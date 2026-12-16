@@ -20,12 +20,13 @@ from opentelemetry.trace import Span, SpanKind
 from pydantic import ValidationError
 
 from autoswe.budget import BudgetGuard, BudgetPolicy, period_bounds
+from autoswe.checkpoints import StageCheckpoints
 from autoswe.db import Database
 from autoswe.events import JobNotifier
 from autoswe.llm.base import LLMError, LLMProvider, TokenUsage, is_metered
 from autoswe.llm.registry import ProviderRegistry
 from autoswe.logging_config import job_id_var
-from autoswe.metering import MeteredProvider, UsageMeter
+from autoswe.metering import MeteredProvider, UsageMeter, usage_columns
 from autoswe.models import Job, JobStatus, StageStatus, utcnow
 from autoswe.observability import (
     JOB_RETRIES,
@@ -74,6 +75,7 @@ class Orchestrator:
         budget: BudgetPolicy | None = None,
         transient_retries: int = 0,
         retry_delay_s: float = 30.0,
+        stage_token_limit: int | None = None,
     ) -> None:
         self._db = db
         self._registry = registry
@@ -87,6 +89,7 @@ class Orchestrator:
         self._budget = budget or BudgetPolicy(None, {}, "month", 200_000)
         self._transient_retries = transient_retries
         self._retry_delay_s = retry_delay_s
+        self._stage_token_limit = stage_token_limit
 
     # --- persistence helpers ----------------------------------------------------------------------
 
@@ -303,7 +306,7 @@ class Orchestrator:
 
     async def _persist_usage(self, job_id: str, llm: LLMProvider) -> None:
         if isinstance(llm, MeteredProvider):
-            await self._update_job(job_id, **_usage_columns(llm.meter.total))
+            await self._update_job(job_id, **usage_columns(llm.meter.total))
 
     async def _run_stages(
         self,
@@ -356,7 +359,7 @@ class Orchestrator:
         started = time.perf_counter()
         before = meter.total
         try:
-            result = await agent.run(state, llm, log)
+            result = await agent.run(state, await self._checkpoints(job_id, stage, llm, log), log)
         except LLMError as exc:
             self._observe(stage, llm.name, "error", started)
             await self._persist_usage(job_id, llm)
@@ -373,6 +376,9 @@ class Orchestrator:
             logger.exception("stage crashed", extra={"stage": stage.value})
             self._observe(stage, llm.name, "error", started)
             await self._persist_usage(job_id, llm)
+            # A saved answer may be what crashed it: a retry must ask again, not replay it.
+            async with self._db.session() as session:
+                await JobRepository(session).clear_answers(job_id, stage.value)
             mark_error(span, exc)
             return await self._fail(
                 job_id, stage, f"{STAGE_LABELS[stage]} crashed ({type(exc).__name__})"
@@ -390,6 +396,20 @@ class Orchestrator:
         })  # fmt: skip
         await self._persist_stage(job_id, stage, state, result, duration, usage, meter.total)
         return None
+
+    async def _checkpoints(
+        self, job_id: str, stage: StageName, llm: LLMProvider, log: Any
+    ) -> LLMProvider:
+        if not isinstance(llm, MeteredProvider):
+            return llm
+
+        async def reused(agent: str) -> None:
+            await log(f"Reusing the {agent} answer saved by an earlier attempt")
+
+        return await StageCheckpoints(
+            llm, self._db, job_id, stage.value,
+            token_limit=self._stage_token_limit, on_reuse=reused,
+        ).load()  # fmt: skip
 
     def _observe(self, stage: StageName, provider: str, outcome: str, started: float) -> float:
         duration = time.perf_counter() - started
@@ -409,7 +429,7 @@ class Orchestrator:
         async with self._db.session() as session:
             repo = JobRepository(session)
             await repo.upsert_files(job_id, (state.files[p] for p in result.files), stage.value)
-            artifacts: dict[str, Any] = _usage_columns(total)
+            artifacts: dict[str, Any] = usage_columns(total)
             if stage is StageName.ANALYZE and state.requirements:
                 artifacts["requirements"] = state.requirements.model_dump()
                 artifacts["project_name"] = state.requirements.project_name[:64]
@@ -434,6 +454,7 @@ class Orchestrator:
                 cache_creation_input_tokens=usage.cache_creation_input_tokens,
                 cost_microusd=usage.cost_microusd,
             )
+            await repo.clear_answers(job_id, stage.value)
         await self._emit(
             job_id,
             "stage.completed",
@@ -519,14 +540,3 @@ class Orchestrator:
                 self._notifier.notify_job(job_id)
         except Exception:
             logger.exception("could not record interruption")
-
-
-def _usage_columns(total: TokenUsage) -> dict[str, int]:
-    return {
-        "input_tokens": total.input_tokens,
-        "output_tokens": total.output_tokens,
-        "cache_read_input_tokens": total.cache_read_input_tokens,
-        "cache_creation_input_tokens": total.cache_creation_input_tokens,
-        "cost_microusd": total.cost_microusd,
-        "unpriced_calls": total.unpriced_calls,
-    }

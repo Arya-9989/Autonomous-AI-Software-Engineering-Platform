@@ -17,6 +17,7 @@ from autoswe.models import (
     JobEvent,
     JobFile,
     JobStatus,
+    StageAnswer,
     StageRun,
     StageStatus,
     utcnow,
@@ -341,6 +342,50 @@ class JobRepository:
         )
         await self.session.commit()
 
+    async def stage_progress(self, job_id: str, stage: str) -> tuple[int, Sequence[StageAnswer]]:
+        """Tokens spent on the stage so far, and the answers earlier attempts saved."""
+        spent = select(StageRun.spent_tokens).where(
+            StageRun.job_id == job_id, StageRun.name == stage
+        )
+        answers = (
+            select(StageAnswer)
+            .where(StageAnswer.job_id == job_id, StageAnswer.stage == stage)
+            .order_by(StageAnswer.id)
+        )
+        return (
+            (await self.session.execute(spent)).scalar_one_or_none() or 0,
+            (await self.session.execute(answers)).scalars().all(),
+        )
+
+    async def record_call(
+        self,
+        job_id: str,
+        stage: str,
+        *,
+        tokens: int,
+        totals: dict[str, int],
+        answer: StageAnswer | None,
+    ) -> None:
+        """Save one model call in one transaction: the job's totals, the stage's spend, and the
+        answer (None when the call failed)."""
+        await self.session.execute(
+            update(Job).where(Job.id == job_id).values(updated_at=utcnow(), **totals)
+        )
+        await self.session.execute(
+            update(StageRun)
+            .where(StageRun.job_id == job_id, StageRun.name == stage)
+            .values(spent_tokens=StageRun.spent_tokens + tokens)
+        )
+        if answer is not None:
+            self.session.add(answer)
+        await self.session.commit()
+
+    async def clear_answers(self, job_id: str, stage: str) -> None:
+        await self.session.execute(
+            delete(StageAnswer).where(StageAnswer.job_id == job_id, StageAnswer.stage == stage)
+        )
+        await self.session.commit()
+
     async def skip_pending_stages(self, job_id: str) -> None:
         await self.session.execute(
             update(StageRun)
@@ -461,8 +506,9 @@ class JobRepository:
         """Requeue the owner's failed job, resuming at the stage that failed.
 
         Its budget reservation was released when it failed, so a fresh one is taken in the same
-        transaction (BudgetRefusedError if it no longer fits). The automatic retry count starts
-        again from zero. Returns False when the job is not ``failed`` (or not the owner's).
+        transaction (BudgetRefusedError if it no longer fits). The automatic retry count and the
+        failed stage's token spend start again from zero. Returns False when the job is not
+        ``failed`` (or not the owner's).
         """
         owned = await self.session.execute(
             select(Job.id).where(Job.id == job_id, Job.owner == owner)
@@ -485,6 +531,9 @@ class JobRepository:
             ):
                 await self.session.rollback()
                 raise BudgetRefusedError(owner)
+        await self.session.execute(
+            update(StageRun).where(StageRun.job_id == job_id).values(spent_tokens=0)
+        )
         self.session.add(JobEvent(job_id=job_id, type="job.retried", payload={}))
         await self.session.commit()
         return True

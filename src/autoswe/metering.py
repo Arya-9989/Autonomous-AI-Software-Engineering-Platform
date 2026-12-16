@@ -41,17 +41,36 @@ class UsageMeter:
         self.calls += 1
 
 
+def usage_columns(total: TokenUsage) -> dict[str, int]:
+    return {
+        "input_tokens": total.input_tokens,
+        "output_tokens": total.output_tokens,
+        "cache_read_input_tokens": total.cache_read_input_tokens,
+        "cache_creation_input_tokens": total.cache_creation_input_tokens,
+        "cost_microusd": total.cost_microusd,
+        "unpriced_calls": total.unpriced_calls,
+    }
+
+
 def price(pricing: PricingTable, response: LLMResponse[BaseModel]) -> TokenUsage:
-    entries = response.billed or ((response.model, response.usage),)
+    return price_attempts(pricing, response.billed or ((response.model, response.usage),))
+
+
+def price_attempts(
+    pricing: PricingTable, entries: tuple[tuple[str, TokenUsage], ...], complete: bool = True
+) -> TokenUsage:
+    """Total usage and cost of one call. ``complete=False``: more may have been billed."""
+    total = TokenUsage()
     cost = 0
-    unpriced = False
+    unpriced = not complete
     for model, usage in entries:
+        total += usage
         call_cost = pricing.cost_microusd(model, usage)
         if call_cost is None:
             unpriced = True
         else:
             cost += call_cost
-    return dataclasses.replace(response.usage, cost_microusd=cost, unpriced_calls=int(unpriced))
+    return dataclasses.replace(total, cost_microusd=cost, unpriced_calls=int(unpriced))
 
 
 class MeteredProvider:
@@ -99,11 +118,23 @@ class MeteredProvider:
     async def _call[T: BaseModel](self, request: LLMRequest[T]) -> LLMResponse[T]:
         if self._guard is not None:
             await self._guard.before_call()
-        response = await self.inner.generate(request)
+        try:
+            response = await self.inner.generate(request)
+        except LLMError as exc:
+            if self.metered and (exc.billed or not exc.usage_complete):
+                model = exc.billed[-1][0] if exc.billed else self.model
+                await self._account(
+                    price_attempts(self._pricing, exc.billed, exc.usage_complete), model
+                )
+            raise
         if not self.metered:  # the offline provider: nothing billed, nothing to price
             self.meter.add(response.usage)
             return response
         usage = price(self._pricing, response)
+        await self._account(usage, response.model)
+        return dataclasses.replace(response, usage=usage)
+
+    async def _account(self, usage: TokenUsage, model: str) -> None:
         self.meter.add(usage)
         if self._guard is not None:
             await self._guard.after_call(usage)
@@ -116,8 +147,7 @@ class MeteredProvider:
             if value:
                 LLM_TOKENS.labels(self.name, direction).inc(value)
         if usage.cost_microusd:
-            LLM_COST.labels(self.name, response.model).inc(usage.cost_microusd / 1_000_000)
-        return dataclasses.replace(response, usage=usage)
+            LLM_COST.labels(self.name, model).inc(usage.cost_microusd / 1_000_000)
 
 
 def _elapsed_ms(started: float) -> float:

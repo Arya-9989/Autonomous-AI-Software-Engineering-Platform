@@ -7,6 +7,8 @@ inputs it was derived from) and hand it to whichever :class:`LLMProvider` the jo
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -30,6 +32,20 @@ class LLMRequest[T: BaseModel]:
     metadata: Mapping[str, str | int | bool] = field(default_factory=dict)
 
 
+def fingerprint(request: LLMRequest[Any]) -> str:
+    """What was asked, independent of provider: agent, prompts and the output schema."""
+    payload = json.dumps(
+        {
+            "agent": request.agent,
+            "system": request.system,
+            "prompt": request.prompt,
+            "schema": request.output_type.model_json_schema(),
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class TokenUsage:
     """Billed tokens, and their cost once the metering layer has priced them.
@@ -45,7 +61,9 @@ class TokenUsage:
     cache_read_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
     cost_microusd: int = 0  # millionths of a US dollar
-    unpriced_calls: int = 0  # calls whose model is not in the pricing table
+    # Calls whose cost is not fully known: the model is not in the pricing table, or the
+    # connection was lost before the provider reported the final usage.
+    unpriced_calls: int = 0
 
     @property
     def total_tokens(self) -> int:
@@ -90,6 +108,11 @@ class LLMError(Exception):
 
     retryable: bool = False
     http_attempts: int | None = None  # set by providers that count their HTTP requests
+    # What the failed call used, per billed attempt (as in LLMResponse): a refusal, a truncated
+    # answer or a lost connection is paid for too.
+    billed: tuple[tuple[str, TokenUsage], ...] = ()
+    # False when the provider may have billed more than ``billed`` says.
+    usage_complete: bool = True
 
 
 class LLMTransientError(LLMError):

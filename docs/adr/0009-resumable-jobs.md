@@ -47,6 +47,22 @@ requeued a job with a clean slate.
   that point into the pipeline state, discards files from any later stage, and records
   `job.resumed`. Then only the remaining stages run. The token and cost totals continue from the
   earlier attempts, which were billed.
+- **Checkpoints inside a stage** (added December 2026). The reviewer makes up to four calls with the
+  default settings: three repair rounds, then the review. Each answer is saved in `stage_answers`
+  the moment it arrives, in the same transaction as the job's token totals. When the stage runs
+  again, a request whose fingerprint (SHA-256 of the prompts and output schema, the one eval
+  recordings use) matches a saved answer gets that answer and no call is made.
+  - The key is the request and not the call's position: a sandbox run sits between the reviewer's
+    calls, so after a resume the third call may be a different question.
+  - The answers are deleted when the stage succeeds, and when it crashes: an answer that crashed
+    the stage must not be replayed on every retry.
+- **Stage token limit** (added December 2026). All attempts at one stage share
+  `STAGE_TOKEN_LIMIT` tokens (default 1,000,000; 0 is unlimited). It is checked before each call,
+  so it overshoots by one call at most, and fails the job with `stage_token_limit_exceeded`, which
+  is not retried automatically. A manual retry starts again from zero.
+- **Lost connections** (added December 2026). The SDK does not wrap errors raised while the stream
+  is being read, so a connection dropped mid-answer used to fail the job as a crash. It is now a
+  transient error like the others, and so is a stream that ends without its final event.
 - **Manual retry.** `POST /api/v1/jobs/{id}/retry` requeues a `failed` job in the same way. It
   answers 409 if the job is not failed and 429 at the active-job limit. The reservation was
   released when the job failed, so a new one is taken in the same transaction as the requeue;
@@ -71,9 +87,14 @@ requeued a job with a clean slate.
   - the `run_after` gate on claims;
   - the 402 path, where only the reviewer ran again after budget room was restored;
   - a checkpoint that no longer validates, which is rerun;
-  - the shutdown requeue keeping the analyst's and architect's work.
-- The interrupted stage itself starts over. There is no checkpoint inside a stage, so a
-  reviewer that failed after a repair round reruns the round.
+  - the shutdown requeue keeping the analyst's and architect's work;
+  - a reviewer that fails after a repair round: the repair is reused, not paid for again;
+  - a saved answer that does not match the new request, which is asked again;
+  - a stage that keeps losing its connection, stopped by the stage token limit.
+- The interrupted stage runs again from its start, but only the calls without a saved answer are
+  made. Sandbox runs are repeated; they cost no tokens.
+- The call that was in flight is paid for again. The Messages API has no idempotency key, and a
+  request ID only comes back with the response, so its answer cannot be recovered.
 - A `queued` job may have run before: its stages, `retries` and event log show the earlier
   attempts. Clients that took `queued` to mean "never ran" should look at those.
 - A provider error that is retryable but persistent (an account-level rate limit) costs up to

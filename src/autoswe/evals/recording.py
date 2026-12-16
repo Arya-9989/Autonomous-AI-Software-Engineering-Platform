@@ -13,7 +13,6 @@ were produced by the deterministic offline provider and say so; they are not Cla
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,7 +21,14 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from autoswe import __version__
-from autoswe.llm.base import LLMError, LLMProvider, LLMRequest, LLMResponse, TokenUsage
+from autoswe.llm.base import (
+    LLMError,
+    LLMProvider,
+    LLMRequest,
+    LLMResponse,
+    TokenUsage,
+    fingerprint,
+)
 
 FORMAT_VERSION = 1
 Source = Literal["offline-provider", "anthropic"]
@@ -74,20 +80,6 @@ class Recording(BaseModel):
         path.parent.mkdir(parents=True, exist_ok=True)
         text = json.dumps(self.model_dump(mode="json"), indent=1, sort_keys=False) + "\n"
         path.write_text(text, encoding="utf-8", newline="\n")
-
-
-def fingerprint(request: LLMRequest[Any]) -> str:
-    """What was asked, independent of provider: agent, prompts and the output schema."""
-    payload = json.dumps(
-        {
-            "agent": request.agent,
-            "system": request.system,
-            "prompt": request.prompt,
-            "schema": request.output_type.model_json_schema(),
-        },
-        sort_keys=True,
-    )
-    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 _TOKEN_FIELDS = (
