@@ -23,7 +23,14 @@ from autoswe.budget import BudgetGuard, BudgetPolicy, period_bounds
 from autoswe.checkpoints import StageCheckpoints
 from autoswe.db import Database
 from autoswe.events import JobNotifier
-from autoswe.llm.base import LLMError, LLMProvider, TokenUsage, is_metered
+from autoswe.llm.base import (
+    LLMError,
+    LLMOutputError,
+    LLMProvider,
+    LLMRefusalError,
+    TokenUsage,
+    is_metered,
+)
 from autoswe.llm.registry import ProviderRegistry
 from autoswe.logging_config import job_id_var
 from autoswe.metering import MeteredProvider, UsageMeter, usage_columns
@@ -377,8 +384,9 @@ class Orchestrator:
                 requeued = await self._retry_later(job_id, stage, message, code, retries + 1)
                 if requeued is not None:
                     return requeued
-            elif not exc.retryable and code is None:
-                # Replaying the same answers would end the same way: a manual retry asks again.
+            elif isinstance(exc, (LLMOutputError, LLMRefusalError)):
+                # The saved answers are part of what the model choked on (a repair can outgrow
+                # the context window), so replaying them could fail every manual retry.
                 await self._clear_answers(job_id)
             return await self._fail(job_id, stage, message, code=code)
         except Exception as exc:
@@ -417,8 +425,11 @@ class Orchestrator:
         return await StageCheckpoints(llm, self._db, job_id, stage.value, on_reuse=reused).load()
 
     async def _clear_answers(self, job_id: str) -> None:
-        async with self._db.session() as session:
-            await JobRepository(session).clear_answers(job_id)
+        try:
+            async with self._db.session() as session:
+                await JobRepository(session).clear_answers(job_id)
+        except Exception:  # tidying up must never decide how a job ends
+            logger.warning("could not delete saved answers", exc_info=True)
 
     def _observe(self, stage: StageName, provider: str, outcome: str, started: float) -> float:
         duration = time.perf_counter() - started

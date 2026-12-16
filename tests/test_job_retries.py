@@ -13,7 +13,9 @@ from sqlalchemy import func, select, update
 
 from autoswe.checkpoints import StageCheckpoints
 from autoswe.llm.base import (
+    LLMConfigurationError,
     LLMOutputError,
+    LLMRefusalError,
     LLMRequest,
     LLMResponse,
     LLMTransientError,
@@ -309,17 +311,27 @@ async def test_a_saved_answer_is_not_reused_for_a_different_request(
     assert provider.calls.count("coder.repair") == 2
 
 
-@pytest.mark.parametrize("error", [RuntimeError, LLMOutputError])
-async def test_a_failure_that_would_repeat_drops_the_saved_answers(
-    harness_factory: HarnessFactory, error: type[Exception]
+@pytest.mark.parametrize(
+    ("error", "kept"),
+    [
+        (RuntimeError, 0), (LLMOutputError, 0), (LLMRefusalError, 0),
+        (LLMConfigurationError, 1), (LLMTransientError, 1),
+    ],
+)  # fmt: skip
+async def test_saved_answers_survive_unless_they_may_be_the_problem(
+    harness_factory: HarnessFactory, error: type[Exception], kept: int
 ) -> None:
     provider = ScriptedProvider(
         {"coder": _broken_code, "coder.repair": _repair, "reviewer": _flaky(1, error)}
     )
-    harness = await harness_factory(registry=registry_with(provider), **RETRYING)
+    harness = await harness_factory(registry=registry_with(provider), job_transient_retries=0)
     job_id = (await harness.submit())["id"]
     assert (await harness.wait_for(job_id, {"succeeded", "failed"}))["status"] == "failed"
-    assert await _saved_answers(harness) == 0
+    assert await _saved_answers(harness) == kept
+
+    await harness.client.post(f"/api/v1/jobs/{job_id}/retry", headers=ALICE)
+    assert (await harness.wait_for(job_id, {"succeeded", "failed"}))["status"] == "succeeded"
+    assert provider.calls.count("coder.repair") == 2 - kept
 
 
 async def test_failed_calls_are_billed_and_one_stage_cannot_spend_everything(

@@ -55,8 +55,9 @@ requeued a job with a clean slate.
   - The key is the request and not the call's position: a sandbox run sits between the reviewer's
     calls, so after a resume the third call may be a different question.
   - The answers are deleted when the stage succeeds, when the job is cancelled, and when the stage
-    crashes or fails in a way retrying cannot fix: replaying the same answers would end the same
-    way. They are kept after a provider or budget failure, for a manual retry.
+    crashes, is refused or gets unusable output: the saved answers are part of what went wrong, so
+    replaying them could fail every manual retry. They are kept after any other failure (provider
+    errors, a rejected API key, the token budget or the stage limit), for a manual retry.
   - Saving is best effort. If the write fails, the stage goes on with the answer it has.
 - **Stage token limit** (added December 2026). When a stage fails with a retryable error and its
   attempts together have used `STAGE_TOKEN_LIMIT` tokens (default 1,000,000; 0 is unlimited), the
@@ -95,7 +96,7 @@ requeued a job with a clean slate.
   - a stage that keeps losing its connection, stopped by the stage token limit.
 - The interrupted stage runs again from its start, but only the calls without a saved answer are
   made. Sandbox runs are repeated; they cost no tokens.
-- The call that was in flight is paid for again. The Messages API has no idempotency key, and a
+- The call that was in flight is paid for again. The SDK sends no idempotency key, and a
   request ID only comes back with the response, so its answer cannot be recovered.
 - A `queued` job may have run before: its stages, `retries` and event log show the earlier
   attempts. Clients that took `queued` to mean "never ran" should look at those.

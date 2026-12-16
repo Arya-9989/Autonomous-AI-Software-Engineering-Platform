@@ -715,8 +715,8 @@ tests/                          # pytest suite
   the gVisor runtime option has not been run.
 - The eval recordings in the repository come from the offline provider. The harness, `--live` mode
   and the recording tool work with Claude, but no live recording has been made yet.
-- A call that was in flight when a job was interrupted is asked, and billed, again: the Messages
-  API has no idempotency key to recover its answer with. If it timed out before anything arrived,
+- A call that was in flight when a job was interrupted is asked, and billed, again: the SDK sends
+  no idempotency key that could recover its answer. If it timed out before anything arrived,
   its tokens are unknown, and the job's cost is marked incomplete.
 
 ## Roadmap (future work, not implemented)
