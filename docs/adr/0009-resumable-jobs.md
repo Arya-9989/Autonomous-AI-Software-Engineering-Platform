@@ -73,7 +73,7 @@ requeued a job with a clean slate.
   - a checkpoint that no longer validates, which is rerun;
   - the shutdown requeue keeping the analyst's and architect's work.
 - The interrupted stage itself starts over. There is no checkpoint inside a stage, so a
-  coder that failed after a repair round reruns the round.
+  reviewer that failed after a repair round reruns the round.
 - A `queued` job may have run before: its stages, `retries` and event log show the earlier
   attempts. Clients that took `queued` to mean "never ran" should look at those.
 - A provider error that is retryable but persistent (an account-level rate limit) costs up to
