@@ -444,3 +444,10 @@ async def test_an_answer_that_cannot_be_used_still_reports_its_usage(
         await _provider(Transport(body)).generate(REQUEST)
     assert raised.value.billed == ((MODEL, TokenUsage(input_tokens=120, output_tokens=7)),)
     assert raised.value.usage_complete
+
+
+@pytest.mark.parametrize("body", ["", _event("ping", {"type": "ping"})])
+async def test_a_stream_with_no_message_in_it_is_transient(body: str) -> None:
+    with pytest.raises(LLMTransientError) as raised:
+        await _provider(Transport(body)).generate(REQUEST)
+    assert raised.value.billed == () and not raised.value.usage_complete

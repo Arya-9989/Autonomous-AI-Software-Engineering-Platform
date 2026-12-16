@@ -135,7 +135,10 @@ class AnthropicProvider:
         stream = None
         try:
             async with self._client.beta.messages.stream(**params) as stream:
-                message = await stream.get_final_message()
+                try:
+                    message = await stream.get_final_message()
+                except AssertionError:  # the SDK's answer to a stream with no message in it
+                    raise httpx2.RemoteProtocolError("empty stream") from None
                 if message.stop_reason is None:  # closed before the final event
                     raise httpx2.RemoteProtocolError("stream ended early")
         except anthropic.AuthenticationError as exc:
@@ -156,9 +159,9 @@ class AnthropicProvider:
                 error.usage_complete = False  # the API may have answered after we gave up
             raise error from exc
         except httpx2.HTTPError as exc:  # the SDK does not wrap errors while reading the stream
-            raise _lost(
-                LLMTransientError("Lost the connection to the Anthropic API"), stream
-            ) from exc
+            error = _lost(LLMTransientError("Lost the connection to the Anthropic API"), stream)
+            error.usage_complete = False
+            raise error from exc
 
         billed = _billed(message.usage, message.model)
         usage = _usage(message.usage)

@@ -3,6 +3,7 @@ retries of failed jobs (POST /jobs/{id}/retry). Completed stages are never paid 
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from typing import Any
 
@@ -10,6 +11,7 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy import func, select, update
 
+from autoswe.checkpoints import StageCheckpoints
 from autoswe.llm.base import (
     LLMOutputError,
     LLMRequest,
@@ -18,9 +20,11 @@ from autoswe.llm.base import (
     TokenUsage,
 )
 from autoswe.llm.offline import OfflineProvider
+from autoswe.metering import MeteredProvider
 from autoswe.models import Job, JobStatus, PrincipalUsage, StageAnswer, utcnow
-from autoswe.pipeline.artifacts import FileBundle, RepairRequest
+from autoswe.pipeline.artifacts import FileBundle, RepairRequest, ReviewReport
 from autoswe.pipeline.orchestrator import Orchestrator
+from autoswe.pricing import PricingTable
 from autoswe.repository import BudgetRefusedError, JobRepository, Reservation
 from tests.conftest import ALICE, BOB, AppHarness, HarnessFactory
 from tests.fakes import PricedProvider, ScriptedProvider, registry_with
@@ -305,9 +309,12 @@ async def test_a_saved_answer_is_not_reused_for_a_different_request(
     assert provider.calls.count("coder.repair") == 2
 
 
-async def test_a_crash_drops_the_saved_answers(harness_factory: HarnessFactory) -> None:
+@pytest.mark.parametrize("error", [RuntimeError, LLMOutputError])
+async def test_a_failure_that_would_repeat_drops_the_saved_answers(
+    harness_factory: HarnessFactory, error: type[Exception]
+) -> None:
     provider = ScriptedProvider(
-        {"coder": _broken_code, "coder.repair": _repair, "reviewer": _flaky(1, RuntimeError)}
+        {"coder": _broken_code, "coder.repair": _repair, "reviewer": _flaky(1, error)}
     )
     harness = await harness_factory(registry=registry_with(provider), **RETRYING)
     job_id = (await harness.submit())["id"]
@@ -342,7 +349,7 @@ async def test_failed_calls_are_billed_and_one_stage_cannot_spend_everything(
     job_id = (await harness.submit())["id"]
     job = await harness.wait_for(job_id, {"succeeded", "failed"})
     assert job["status"] == "failed" and job["error_code"] == "stage_token_limit_exceeded"
-    assert provider.coder_calls == 3  # 1,200 + 1,200 + 1,200 >= 3,000: no fourth call
+    assert provider.coder_calls == 3  # 3 * 1,200 >= 3,000: not retried again
     assert job["input_tokens"] == 5 * 1_000 and job["output_tokens"] == 5 * 200
     assert job["cost_usd"] > 0 and job["cost_complete"] is False
     usage = (await harness.client.get("/api/v1/usage", headers=ALICE)).json()["usage"]
@@ -352,3 +359,75 @@ async def test_failed_calls_are_billed_and_one_stage_cannot_spend_everything(
     await harness.client.post(f"/api/v1/jobs/{job_id}/retry", headers=ALICE)
     job = await harness.wait_for(job_id, {"succeeded", "failed"})
     assert job["status"] == "succeeded", job["error"]
+
+
+async def test_the_stage_limit_never_stops_a_stage_that_does_not_fail(
+    harness_factory: HarnessFactory,
+) -> None:
+    harness = await harness_factory(registry=registry_with(PricedProvider()), stage_token_limit=1)
+    job = await harness.wait_for((await harness.submit())["id"], {"succeeded", "failed"})
+    assert job["status"] == "succeeded", job["error"]
+
+
+async def test_cancelling_a_waiting_job_drops_its_saved_answers(
+    harness_factory: HarnessFactory,
+) -> None:
+    provider = ScriptedProvider(
+        {"coder": _broken_code, "coder.repair": _repair, "reviewer": _flaky(1)}
+    )
+    harness = await harness_factory(
+        registry=registry_with(provider), job_transient_retries=1, job_retry_delay_s=600
+    )
+    job_id = (await harness.submit())["id"]
+    for _ in range(400):  # until the failed review has put the job back in the queue
+        if "reviewer" in provider.calls and await _status(harness, job_id) == "queued":
+            break
+        await asyncio.sleep(0.05)
+    assert await _saved_answers(harness) == 1
+    async with harness.app.state.services.db.session() as session:
+        assert await JobRepository(session).request_cancel(job_id) == "cancelled"
+    assert await _saved_answers(harness) == 0
+
+
+async def _status(harness: AppHarness, job_id: str) -> str:
+    body = (await harness.client.get(f"/api/v1/jobs/{job_id}", headers=ALICE)).json()
+    return str(body["status"])
+
+
+async def test_saved_answers_are_served_once_each_and_only_if_still_valid(
+    harness_factory: HarnessFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = await harness_factory(worker_enabled=False)
+    job_id = (await harness.submit())["id"]
+    db = harness.app.state.services.db
+    scores = iter(range(1, 10))
+
+    def review(_request: LLMRequest[Any]) -> BaseModel:
+        return ReviewReport(summary="ok", score=next(scores), findings=[])
+
+    request = LLMRequest(agent="reviewer", system="s", prompt="p", output_type=ReviewReport)
+
+    async def attempt() -> StageCheckpoints:
+        inner = MeteredProvider(ScriptedProvider({"reviewer": review}), PricingTable.load())
+        return await StageCheckpoints(inner, db, job_id, "review").load()
+
+    first = await attempt()
+    assert [(await first.generate(request)).output.score for _ in range(2)] == [1, 2]
+    second = await attempt()
+    assert second.spent == 2 * 30  # kept across attempts
+    assert [(await second.generate(request)).output.score for _ in range(3)] == [1, 2, 3]
+    assert second.spent == 3 * 30  # only the new call cost anything
+
+    async with db.session() as session:
+        await session.execute(update(StageAnswer).values(output={"schema": "from v0"}))
+        await session.commit()
+    third = await attempt()
+    assert (await third.generate(request)).output.score == 4
+
+    async def no_database(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("database is gone")
+
+    monkeypatch.setattr(JobRepository, "record_call", no_database)
+    fourth = await attempt()
+    other = LLMRequest(agent="reviewer", system="s", prompt="q", output_type=ReviewReport)
+    assert (await fourth.generate(other)).output.score == 5  # the paid answer is not lost

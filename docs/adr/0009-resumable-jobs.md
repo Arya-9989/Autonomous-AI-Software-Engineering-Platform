@@ -54,12 +54,14 @@ requeued a job with a clean slate.
   recordings use) matches a saved answer gets that answer and no call is made.
   - The key is the request and not the call's position: a sandbox run sits between the reviewer's
     calls, so after a resume the third call may be a different question.
-  - The answers are deleted when the stage succeeds, and when it crashes: an answer that crashed
-    the stage must not be replayed on every retry.
-- **Stage token limit** (added December 2026). All attempts at one stage share
-  `STAGE_TOKEN_LIMIT` tokens (default 1,000,000; 0 is unlimited). It is checked before each call,
-  so it overshoots by one call at most, and fails the job with `stage_token_limit_exceeded`, which
-  is not retried automatically. A manual retry starts again from zero.
+  - The answers are deleted when the stage succeeds, when the job is cancelled, and when the stage
+    crashes or fails in a way retrying cannot fix: replaying the same answers would end the same
+    way. They are kept after a provider or budget failure, for a manual retry.
+  - Saving is best effort. If the write fails, the stage goes on with the answer it has.
+- **Stage token limit** (added December 2026). When a stage fails with a retryable error and its
+  attempts together have used `STAGE_TOKEN_LIMIT` tokens (default 1,000,000; 0 is unlimited), the
+  job is not requeued and fails with `stage_token_limit_exceeded`. It only decides whether to try
+  again, so a large stage that does not fail is never stopped. A manual retry starts from zero.
 - **Lost connections** (added December 2026). The SDK does not wrap errors raised while the stream
   is being read, so a connection dropped mid-answer used to fail the job as a crash. It is now a
   transient error like the others, and so is a stream that ends without its final event.

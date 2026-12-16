@@ -6,11 +6,12 @@ already asked gets the saved answer and costs nothing. "Exactly" is the request'
 (prompts and output schema), not its position: in the reviewer a sandbox run sits between the
 calls, so the third call of a resumed stage need not be the question the third call was before.
 
-It also enforces the stage's token limit, across attempts.
+It also keeps count of what all attempts at the stage have spent (STAGE_TOKEN_LIMIT).
 """
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from typing import Self
@@ -23,13 +24,7 @@ from autoswe.metering import MeteredProvider, usage_columns
 from autoswe.models import StageAnswer
 from autoswe.repository import JobRepository
 
-STAGE_LIMIT_EXCEEDED = "stage_token_limit_exceeded"
-
-
-class StageTokenLimitError(LLMError):
-    """The stage's attempts together used more than STAGE_TOKEN_LIMIT. Not retryable."""
-
-    code = STAGE_LIMIT_EXCEEDED
+logger = logging.getLogger(__name__)
 
 
 class StageCheckpoints:
@@ -42,7 +37,6 @@ class StageCheckpoints:
         job_id: str,
         stage: str,
         *,
-        token_limit: int | None = None,
         on_reuse: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self.name = inner.name
@@ -52,14 +46,13 @@ class StageCheckpoints:
         self._db = db
         self._job_id = job_id
         self._stage = stage
-        self._limit = token_limit
         self._on_reuse = on_reuse
-        self._spent = 0
+        self.spent = 0
         self._saved: defaultdict[str, deque[StageAnswer]] = defaultdict(deque)
 
     async def load(self) -> Self:
         async with self._db.session() as session:
-            self._spent, answers = await JobRepository(session).stage_progress(
+            self.spent, answers = await JobRepository(session).stage_progress(
                 self._job_id, self._stage
             )
         for answer in answers:
@@ -81,10 +74,6 @@ class StageCheckpoints:
                     await self._on_reuse(request.agent)
                 return LLMResponse(output=output, model=answer.model)
 
-        if self._limit is not None and self._spent >= self._limit:
-            raise StageTokenLimitError(
-                f"Stage token limit reached: {self._spent} of {self._limit} tokens used"
-            )
         before = self._inner.meter.total
         try:
             response = await self._inner.generate(request)
@@ -103,9 +92,14 @@ class StageCheckpoints:
     async def _record(self, before: TokenUsage, answer: StageAnswer | None) -> None:
         total = self._inner.meter.total
         tokens = (total - before).total_tokens
-        self._spent += tokens
-        async with self._db.session() as session:
-            await JobRepository(session).record_call(
-                self._job_id, self._stage, tokens=tokens, totals=usage_columns(total),
-                answer=answer,
-            )  # fmt: skip
+        self.spent += tokens
+        try:
+            async with self._db.session() as session:
+                await JobRepository(session).record_call(
+                    self._job_id, self._stage, tokens=tokens, totals=usage_columns(total),
+                    answer=answer,
+                )  # fmt: skip
+        except Exception:
+            # Losing a checkpoint costs a repeated call at worst. It must not discard the answer
+            # in hand, or hide the provider error that decides whether the job is retried.
+            logger.warning("could not save a stage checkpoint", exc_info=True)

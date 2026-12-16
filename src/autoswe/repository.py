@@ -169,6 +169,7 @@ class JobRepository:
             await self.session.execute(
                 update(StageRun).where(StageRun.job_id == job_id).values(status=StageStatus.SKIPPED)
             )
+            await self.session.execute(delete(StageAnswer).where(StageAnswer.job_id == job_id))
             self.session.add(JobEvent(job_id=job_id, type="job.cancelled", payload={}))
             await self.session.commit()
             return "cancelled"
@@ -380,10 +381,9 @@ class JobRepository:
             self.session.add(answer)
         await self.session.commit()
 
-    async def clear_answers(self, job_id: str, stage: str) -> None:
-        await self.session.execute(
-            delete(StageAnswer).where(StageAnswer.job_id == job_id, StageAnswer.stage == stage)
-        )
+    async def clear_answers(self, job_id: str) -> None:
+        """Only the stage in progress has saved answers, so this is always that stage's."""
+        await self.session.execute(delete(StageAnswer).where(StageAnswer.job_id == job_id))
         await self.session.commit()
 
     async def skip_pending_stages(self, job_id: str) -> None:

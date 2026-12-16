@@ -155,8 +155,9 @@ class Settings(SandboxSettings):
     # Reserved when a job is submitted and topped up in chunks of this size while it runs, so
     # concurrent jobs cannot all pass a check that only one of them fits under.
     job_token_reservation: int = Field(default=200_000, ge=1_000)
-    # Tokens all attempts at one stage may use together, so a stage that keeps failing cannot
-    # spend the whole budget. 0 = unlimited. Checked before each call: overshoots by one at most.
+    # Once the attempts at one stage have used this many tokens together, a transient failure is
+    # not retried automatically, so a stage that keeps failing cannot spend the whole budget.
+    # A stage that does not fail is never stopped by it. 0 = unlimited.
     stage_token_limit: int = Field(default=1_000_000, ge=0)
     pricing_file: Path | None = None
 

@@ -53,6 +53,7 @@ from autoswe.tracing import mark_error, tracer
 logger = logging.getLogger(__name__)
 
 HEARTBEAT_INTERVAL_S = 10.0
+STAGE_LIMIT_EXCEEDED = "stage_token_limit_exceeded"
 
 
 class JobCancelledError(Exception):
@@ -358,27 +359,34 @@ class Orchestrator:
         stage = agent.stage
         started = time.perf_counter()
         before = meter.total
+        calls = await self._checkpoints(job_id, stage, llm, log)
         try:
-            result = await agent.run(state, await self._checkpoints(job_id, stage, llm, log), log)
+            result = await agent.run(state, calls, log)
         except LLMError as exc:
             self._observe(stage, llm.name, "error", started)
             await self._persist_usage(job_id, llm)
             code = getattr(exc, "code", None)
             mark_error(span, exc, code or type(exc).__name__)
             message = f"{STAGE_LABELS[stage]}: {exc}"
-            if exc.retryable and retries < self._transient_retries:
+            limit, spent = self._stage_token_limit, getattr(calls, "spent", 0)
+            if exc.retryable and limit is not None and spent >= limit:
+                code = STAGE_LIMIT_EXCEEDED
+                message += f" (not retried: the stage has used {spent} of {limit} tokens)"
+            elif exc.retryable and retries < self._transient_retries:
                 span.set_attribute("autoswe.stage.retry_scheduled", True)
                 requeued = await self._retry_later(job_id, stage, message, code, retries + 1)
                 if requeued is not None:
                     return requeued
+            elif not exc.retryable and code is None:
+                # Replaying the same answers would end the same way: a manual retry asks again.
+                await self._clear_answers(job_id)
             return await self._fail(job_id, stage, message, code=code)
         except Exception as exc:
             logger.exception("stage crashed", extra={"stage": stage.value})
             self._observe(stage, llm.name, "error", started)
             await self._persist_usage(job_id, llm)
             # A saved answer may be what crashed it: a retry must ask again, not replay it.
-            async with self._db.session() as session:
-                await JobRepository(session).clear_answers(job_id, stage.value)
+            await self._clear_answers(job_id)
             mark_error(span, exc)
             return await self._fail(
                 job_id, stage, f"{STAGE_LABELS[stage]} crashed ({type(exc).__name__})"
@@ -406,10 +414,11 @@ class Orchestrator:
         async def reused(agent: str) -> None:
             await log(f"Reusing the {agent} answer saved by an earlier attempt")
 
-        return await StageCheckpoints(
-            llm, self._db, job_id, stage.value,
-            token_limit=self._stage_token_limit, on_reuse=reused,
-        ).load()  # fmt: skip
+        return await StageCheckpoints(llm, self._db, job_id, stage.value, on_reuse=reused).load()
+
+    async def _clear_answers(self, job_id: str) -> None:
+        async with self._db.session() as session:
+            await JobRepository(session).clear_answers(job_id)
 
     def _observe(self, stage: StageName, provider: str, outcome: str, started: float) -> float:
         duration = time.perf_counter() - started
@@ -454,7 +463,7 @@ class Orchestrator:
                 cache_creation_input_tokens=usage.cache_creation_input_tokens,
                 cost_microusd=usage.cost_microusd,
             )
-            await repo.clear_answers(job_id, stage.value)
+            await repo.clear_answers(job_id)
         await self._emit(
             job_id,
             "stage.completed",
@@ -514,6 +523,7 @@ class Orchestrator:
         return JobStatus.FAILED
 
     async def _cancelled(self, job_id: str) -> JobStatus:
+        await self._clear_answers(job_id)
         async with self._db.session() as session:
             await JobRepository(session).skip_pending_stages(job_id)
         await self._finish(
