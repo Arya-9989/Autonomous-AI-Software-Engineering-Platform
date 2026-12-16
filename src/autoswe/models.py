@@ -170,10 +170,29 @@ class StageRun(Base):
         BigInteger, default=0, server_default="0"
     )
     cost_microusd: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    # Tokens used by every attempt at this stage, failed ones included (the columns above only
+    # describe the attempt that succeeded). Checked against STAGE_TOKEN_LIMIT.
+    spent_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
     job: Mapped[Job] = relationship(back_populates="stages")
+
+
+class StageAnswer(Base):
+    """A model answer saved while its stage is still running, so a resumed stage reuses it.
+
+    Deleted when the stage succeeds: from then on the stage's own artifacts are the checkpoint.
+    """
+
+    __tablename__ = "stage_answers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    stage: Mapped[str] = mapped_column(String(32))
+    request_sha256: Mapped[str] = mapped_column(String(64))
+    model: Mapped[str] = mapped_column(String(128))
+    output: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
 class JobFile(Base):

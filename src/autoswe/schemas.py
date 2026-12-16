@@ -170,7 +170,9 @@ class JobDetail(JobSummary):
     cache_creation_input_tokens: int = 0
     cost_usd: float = Field(default=0.0, description="From the pricing table (GET /pricing)")
     cost_complete: bool = Field(
-        default=True, description="False when some calls used a model the table does not price"
+        default=True,
+        description="False when some calls used a model the table does not price, or lost their "
+        "connection before the final usage arrived",
     )
     error_code: str | None = Field(
         default=None, description="Machine-readable failure, e.g. token_budget_exceeded"

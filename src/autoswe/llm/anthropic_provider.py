@@ -132,9 +132,15 @@ class AnthropicProvider:
 
     async def _generate[T: BaseModel](self, request: LLMRequest[T]) -> LLMResponse[T]:
         params = self.build_params(request)
+        stream = None
         try:
             async with self._client.beta.messages.stream(**params) as stream:
-                message = await stream.get_final_message()
+                try:
+                    message = await stream.get_final_message()
+                except AssertionError:  # the SDK's answer to a stream with no message in it
+                    raise httpx2.RemoteProtocolError("empty stream") from None
+                if message.stop_reason is None:  # closed before the final event
+                    raise httpx2.RemoteProtocolError("stream ended early")
         except anthropic.AuthenticationError as exc:
             raise LLMConfigurationError("Anthropic rejected the API key") from exc
         except anthropic.PermissionDeniedError as exc:
@@ -144,11 +150,18 @@ class AnthropicProvider:
         except anthropic.BadRequestError as exc:
             raise LLMConfigurationError(f"Request rejected: {exc.message}") from exc
         except anthropic.RateLimitError as exc:
-            raise LLMTransientError("Rate limited by the Anthropic API") from exc
+            raise _lost(LLMTransientError("Rate limited by the Anthropic API"), stream) from exc
         except anthropic.APIStatusError as exc:
-            raise _status_error(exc) from exc
+            raise _lost(_status_error(exc), stream) from exc
         except anthropic.APIConnectionError as exc:  # includes timeouts
-            raise LLMTransientError("Could not reach the Anthropic API") from exc
+            error = _lost(LLMTransientError("Could not reach the Anthropic API"), stream)
+            if isinstance(exc, anthropic.APITimeoutError):
+                error.usage_complete = False  # the API may have answered after we gave up
+            raise error from exc
+        except httpx2.HTTPError as exc:  # the SDK does not wrap errors while reading the stream
+            error = _lost(LLMTransientError("Lost the connection to the Anthropic API"), stream)
+            error.usage_complete = False
+            raise error from exc
 
         billed = _billed(message.usage, message.model)
         usage = _usage(message.usage)
@@ -164,6 +177,14 @@ class AnthropicProvider:
             },
         )
 
+        try:
+            output = self._parse(request, message)
+        except LLMError as exc:
+            exc.billed = billed  # an answer we cannot use is billed all the same
+            raise
+        return LLMResponse(output=output, model=message.model, usage=usage, billed=billed)
+
+    def _parse[T: BaseModel](self, request: LLMRequest[T], message: Any) -> T:
         if message.stop_reason == "refusal":
             details = getattr(message, "stop_details", None)
             category = getattr(details, "category", None) if details else None
@@ -186,7 +207,7 @@ class AnthropicProvider:
                 f"{request.agent} output did not match {request.output_type.__name__}: "
                 f"{exc.error_count()} validation error(s)"
             ) from exc
-        return LLMResponse(output=output, model=message.model, usage=usage, billed=billed)
+        return output
 
 
 # Error types (``error.type`` in an API error body) that are worth resubmitting later.
@@ -209,6 +230,25 @@ def _status_error(exc: anthropic.APIStatusError) -> LLMTransientError | LLMConfi
         return LLMTransientError(f"Anthropic API error ({label}); resubmit the job later")
     label = error_type or f"HTTP {exc.status_code}"
     return LLMConfigurationError(f"Anthropic API error ({label})")
+
+
+def _lost[E: LLMError](error: E, stream: Any) -> E:
+    """Attach what is known about a call whose stream broke before its final usage arrived.
+
+    ``message_start`` reports the input exactly. The output total only comes at the end, so it
+    is estimated from the text received, at about four characters per token.
+    """
+    try:
+        message = stream.current_message_snapshot
+    except (AttributeError, AssertionError):  # failed before message_start: nothing to count
+        return error
+    text = sum(len(getattr(block, "text", None) or "") for block in message.content)
+    billed = _billed(message.usage, message.model)
+    model, last = billed[-1]
+    last = dataclasses.replace(last, output_tokens=max(last.output_tokens, text // 4))
+    error.billed = (*billed[:-1], (model, last))
+    error.usage_complete = False
+    return error
 
 
 def _usage(usage: Any) -> TokenUsage:

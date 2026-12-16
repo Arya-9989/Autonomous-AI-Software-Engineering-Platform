@@ -3,17 +3,30 @@ retries of failed jobs (POST /jobs/{id}/retry). Completed stages are never paid 
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from typing import Any
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import update
+from sqlalchemy import func, select, update
 
-from autoswe.llm.base import LLMOutputError, LLMRequest, LLMResponse, LLMTransientError
+from autoswe.checkpoints import StageCheckpoints
+from autoswe.llm.base import (
+    LLMConfigurationError,
+    LLMOutputError,
+    LLMRefusalError,
+    LLMRequest,
+    LLMResponse,
+    LLMTransientError,
+    TokenUsage,
+)
 from autoswe.llm.offline import OfflineProvider
-from autoswe.models import Job, JobStatus, PrincipalUsage, utcnow
+from autoswe.metering import MeteredProvider
+from autoswe.models import Job, JobStatus, PrincipalUsage, StageAnswer, utcnow
+from autoswe.pipeline.artifacts import FileBundle, RepairRequest, ReviewReport
 from autoswe.pipeline.orchestrator import Orchestrator
+from autoswe.pricing import PricingTable
 from autoswe.repository import BudgetRefusedError, JobRepository, Reservation
 from tests.conftest import ALICE, BOB, AppHarness, HarnessFactory
 from tests.fakes import PricedProvider, ScriptedProvider, registry_with
@@ -234,3 +247,199 @@ def test_backoff_doubles_with_jitter_and_is_capped() -> None:
     for attempt, base in ((1, 30.0), (2, 60.0), (3, 120.0), (9, 600.0)):
         delays = [orchestrator._retry_delay(attempt) for _ in range(50)]
         assert all(0.8 * base <= delay <= 1.2 * base for delay in delays), attempt
+
+
+# --- checkpoints inside a stage ------------------------------------------------------------------
+
+
+async def _broken_code(request: LLMRequest[Any]) -> BaseModel:
+    """The offline project with a syntax error, so the reviewer has to ask for a repair."""
+    bundle = (await OfflineProvider().generate(request)).output
+    files = [
+        f.model_copy(update={"content": "def broken(:\n"}) if f.path == "app/main.py" else f
+        for f in bundle.files
+    ]
+    return FileBundle(files=files)
+
+
+def _repair(request: LLMRequest[Any]) -> BaseModel:
+    files = RepairRequest.model_validate(request.context["repair"]).files
+    return FileBundle(files=[f.model_copy(update={"content": "VALUE = 1\n"}) for f in files])
+
+
+async def _saved_answers(harness: AppHarness) -> int:
+    async with harness.app.state.services.db.session() as session:
+        query = select(func.count()).select_from(StageAnswer)
+        return int((await session.execute(query)).scalar_one())
+
+
+async def test_a_resumed_reviewer_does_not_pay_for_its_repair_again(
+    harness_factory: HarnessFactory,
+) -> None:
+    provider = ScriptedProvider(
+        {"coder": _broken_code, "coder.repair": _repair, "reviewer": _flaky(1)}
+    )
+    harness = await harness_factory(registry=registry_with(provider), **RETRYING)
+    job = await harness.wait_for((await harness.submit())["id"], {"succeeded", "failed"})
+
+    assert job["status"] == "succeeded", job["error"]
+    assert provider.calls.count("reviewer") == 2
+    assert provider.calls.count("coder.repair") == 1  # the saved answer was reused
+    logs = [p["message"] for kind, p in await _events(harness, job["id"]) if kind == "stage.log"]
+    assert "Reusing the coder.repair answer saved by an earlier attempt" in logs
+    path = f"/api/v1/jobs/{job['id']}/files/app/main.py"
+    main = await harness.client.get(path, headers=ALICE)
+    assert "VALUE = 1" in main.text  # and applied
+    assert await _saved_answers(harness) == 0  # the finished stage is the checkpoint now
+
+
+async def test_a_saved_answer_is_not_reused_for_a_different_request(
+    harness_factory: HarnessFactory,
+) -> None:
+    provider = ScriptedProvider(
+        {"coder": _broken_code, "coder.repair": _repair, "reviewer": _flaky(1)}
+    )
+    harness = await harness_factory(registry=registry_with(provider), job_transient_retries=0)
+    job_id = (await harness.submit())["id"]
+    assert (await harness.wait_for(job_id, {"succeeded", "failed"}))["status"] == "failed"
+    assert await _saved_answers(harness) == 1
+    async with harness.app.state.services.db.session() as session:
+        await session.execute(update(StageAnswer).values(request_sha256="0" * 64))
+        await session.commit()
+    await harness.client.post(f"/api/v1/jobs/{job_id}/retry", headers=ALICE)
+    assert (await harness.wait_for(job_id, {"succeeded", "failed"}))["status"] == "succeeded"
+    assert provider.calls.count("coder.repair") == 2
+
+
+@pytest.mark.parametrize(
+    ("error", "kept"),
+    [
+        (RuntimeError, 0), (LLMOutputError, 0), (LLMRefusalError, 0),
+        (LLMConfigurationError, 1), (LLMTransientError, 1),
+    ],
+)  # fmt: skip
+async def test_saved_answers_survive_unless_they_may_be_the_problem(
+    harness_factory: HarnessFactory, error: type[Exception], kept: int
+) -> None:
+    provider = ScriptedProvider(
+        {"coder": _broken_code, "coder.repair": _repair, "reviewer": _flaky(1, error)}
+    )
+    harness = await harness_factory(registry=registry_with(provider), job_transient_retries=0)
+    job_id = (await harness.submit())["id"]
+    assert (await harness.wait_for(job_id, {"succeeded", "failed"}))["status"] == "failed"
+    assert await _saved_answers(harness) == kept
+
+    await harness.client.post(f"/api/v1/jobs/{job_id}/retry", headers=ALICE)
+    assert (await harness.wait_for(job_id, {"succeeded", "failed"}))["status"] == "succeeded"
+    assert provider.calls.count("coder.repair") == 2 - kept
+
+
+async def test_failed_calls_are_billed_and_one_stage_cannot_spend_everything(
+    harness_factory: HarnessFactory,
+) -> None:
+    class Dropping(PricedProvider):
+        """Every coder call loses its connection after using 1,200 tokens."""
+
+        broken = True
+        coder_calls = 0
+
+        async def generate[T: BaseModel](self, request: LLMRequest[T]) -> LLMResponse[T]:
+            if request.agent == "coder":
+                self.coder_calls += 1
+                if self.broken:
+                    error = LLMTransientError("connection lost")
+                    error.billed = ((self.model, TokenUsage(1_000, 200)),)
+                    error.usage_complete = False
+                    raise error
+            return await super().generate(request)
+
+    provider = Dropping()
+    harness = await harness_factory(
+        registry=registry_with(provider), job_transient_retries=10, job_retry_delay_s=0,
+        stage_token_limit=3_000,
+    )  # fmt: skip
+    job_id = (await harness.submit())["id"]
+    job = await harness.wait_for(job_id, {"succeeded", "failed"})
+    assert job["status"] == "failed" and job["error_code"] == "stage_token_limit_exceeded"
+    assert provider.coder_calls == 3  # 3 * 1,200 >= 3,000: not retried again
+    assert job["input_tokens"] == 5 * 1_000 and job["output_tokens"] == 5 * 200
+    assert job["cost_usd"] > 0 and job["cost_complete"] is False
+    usage = (await harness.client.get("/api/v1/usage", headers=ALICE)).json()["usage"]
+    assert usage["input_tokens"] + usage["output_tokens"] == 5 * 1_200  # the ledger agrees
+
+    provider.broken = False  # a manual retry gets a fresh allowance
+    await harness.client.post(f"/api/v1/jobs/{job_id}/retry", headers=ALICE)
+    job = await harness.wait_for(job_id, {"succeeded", "failed"})
+    assert job["status"] == "succeeded", job["error"]
+
+
+async def test_the_stage_limit_never_stops_a_stage_that_does_not_fail(
+    harness_factory: HarnessFactory,
+) -> None:
+    harness = await harness_factory(registry=registry_with(PricedProvider()), stage_token_limit=1)
+    job = await harness.wait_for((await harness.submit())["id"], {"succeeded", "failed"})
+    assert job["status"] == "succeeded", job["error"]
+
+
+async def test_cancelling_a_waiting_job_drops_its_saved_answers(
+    harness_factory: HarnessFactory,
+) -> None:
+    provider = ScriptedProvider(
+        {"coder": _broken_code, "coder.repair": _repair, "reviewer": _flaky(1)}
+    )
+    harness = await harness_factory(
+        registry=registry_with(provider), job_transient_retries=1, job_retry_delay_s=600
+    )
+    job_id = (await harness.submit())["id"]
+    for _ in range(400):  # until the failed review has put the job back in the queue
+        if "reviewer" in provider.calls and await _status(harness, job_id) == "queued":
+            break
+        await asyncio.sleep(0.05)
+    assert await _saved_answers(harness) == 1
+    async with harness.app.state.services.db.session() as session:
+        assert await JobRepository(session).request_cancel(job_id) == "cancelled"
+    assert await _saved_answers(harness) == 0
+
+
+async def _status(harness: AppHarness, job_id: str) -> str:
+    body = (await harness.client.get(f"/api/v1/jobs/{job_id}", headers=ALICE)).json()
+    return str(body["status"])
+
+
+async def test_saved_answers_are_served_once_each_and_only_if_still_valid(
+    harness_factory: HarnessFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = await harness_factory(worker_enabled=False)
+    job_id = (await harness.submit())["id"]
+    db = harness.app.state.services.db
+    scores = iter(range(1, 10))
+
+    def review(_request: LLMRequest[Any]) -> BaseModel:
+        return ReviewReport(summary="ok", score=next(scores), findings=[])
+
+    request = LLMRequest(agent="reviewer", system="s", prompt="p", output_type=ReviewReport)
+
+    async def attempt() -> StageCheckpoints:
+        inner = MeteredProvider(ScriptedProvider({"reviewer": review}), PricingTable.load())
+        return await StageCheckpoints(inner, db, job_id, "review").load()
+
+    first = await attempt()
+    assert [(await first.generate(request)).output.score for _ in range(2)] == [1, 2]
+    second = await attempt()
+    assert second.spent == 2 * 30  # kept across attempts
+    assert [(await second.generate(request)).output.score for _ in range(3)] == [1, 2, 3]
+    assert second.spent == 3 * 30  # only the new call cost anything
+
+    async with db.session() as session:
+        await session.execute(update(StageAnswer).values(output={"schema": "from v0"}))
+        await session.commit()
+    third = await attempt()
+    assert (await third.generate(request)).output.score == 4
+
+    async def no_database(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("database is gone")
+
+    monkeypatch.setattr(JobRepository, "record_call", no_database)
+    fourth = await attempt()
+    other = LLMRequest(agent="reviewer", system="s", prompt="q", output_type=ReviewReport)
+    assert (await fourth.generate(other)).output.score == 5  # the paid answer is not lost

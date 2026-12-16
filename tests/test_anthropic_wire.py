@@ -15,7 +15,7 @@ responses keep these shapes. No call to api.anthropic.com is made anywhere in th
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import anthropic
@@ -25,6 +25,7 @@ import pytest
 from autoswe.llm.anthropic_provider import FALLBACK_BETA, AnthropicProvider
 from autoswe.llm.base import (
     LLMConfigurationError,
+    LLMError,
     LLMOutputError,
     LLMRefusalError,
     LLMRequest,
@@ -381,3 +382,72 @@ async def test_http_overloaded_status_is_transient() -> None:
 
     with pytest.raises(LLMTransientError):
         await _provider(Transport(overloaded)).generate(REQUEST)
+
+
+def _dropped(body: str, error: Exception) -> Callable[[httpx2.Request], httpx2.Response]:
+    """A response whose connection fails after ``body`` has been received."""
+
+    class Broken(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield body.encode()
+            raise error
+
+    return lambda _request: httpx2.Response(
+        200, headers={"content-type": "text/event-stream"}, stream=Broken()
+    )
+
+
+@pytest.mark.parametrize(
+    "error", [httpx2.ReadTimeout("slow"), httpx2.RemoteProtocolError("peer closed")]
+)
+async def test_a_connection_lost_mid_stream_is_transient_and_reports_what_it_used(
+    error: Exception,
+) -> None:
+    received = '{"summary": "' + "x" * 387  # 400 characters
+    body = _message_start(cache_read_input_tokens=900) + _text_block(0, received)
+    with pytest.raises(LLMTransientError) as raised:
+        await _provider(Transport(_dropped(body, error))).generate(REQUEST)
+    # Input is exact (message_start); output is estimated from the text that arrived.
+    usage = TokenUsage(input_tokens=1020, output_tokens=100, cache_read_input_tokens=900)
+    assert raised.value.billed == ((MODEL, usage),)
+    assert not raised.value.usage_complete
+
+
+async def test_a_stream_that_ends_early_is_transient_not_bad_output() -> None:
+    body = _message_start() + _text_block(0, '{"summary": "par')
+    with pytest.raises(LLMTransientError) as raised:
+        await _provider(Transport(body)).generate(REQUEST)
+    assert raised.value.billed and not raised.value.usage_complete
+
+
+async def test_a_timeout_before_any_answer_is_reported_as_unknown_usage() -> None:
+    def timeout(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout("no answer", request=request)
+
+    with pytest.raises(LLMTransientError) as raised:
+        await _provider(Transport(timeout)).generate(REQUEST)
+    assert raised.value.billed == () and not raised.value.usage_complete
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (_message_start() + _message_end("refusal", output_tokens=7), LLMRefusalError),
+        (_message_start() + _text_block(0, "{") + _message_end("max_tokens", 7), LLMOutputError),
+        (_message_start() + _text_block(0, "{}") + _message_end(output_tokens=7), LLMOutputError),
+    ],
+)
+async def test_an_answer_that_cannot_be_used_still_reports_its_usage(
+    body: str, expected: type[LLMError]
+) -> None:
+    with pytest.raises(expected) as raised:
+        await _provider(Transport(body)).generate(REQUEST)
+    assert raised.value.billed == ((MODEL, TokenUsage(input_tokens=120, output_tokens=7)),)
+    assert raised.value.usage_complete
+
+
+@pytest.mark.parametrize("body", ["", _event("ping", {"type": "ping"})])
+async def test_a_stream_with_no_message_in_it_is_transient(body: str) -> None:
+    with pytest.raises(LLMTransientError) as raised:
+        await _provider(Transport(body)).generate(REQUEST)
+    assert raised.value.billed == () and not raised.value.usage_complete

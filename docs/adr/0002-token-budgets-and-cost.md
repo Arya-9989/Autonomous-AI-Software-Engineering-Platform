@@ -65,7 +65,12 @@ it with a migration.
 - The reservation size is a trade-off: large values refuse jobs that would have fit, small values
   mean more top-up writes. It is clamped to the budget, so a budget smaller than one reservation
   still admits a job.
-- The tokens of a call that fails mid-stream are not known to us and are not counted.
+- A failed call is counted too. A refusal, a truncated answer or one that does not match the schema
+  reports its usage like any other. When the connection is lost mid-stream the input is known
+  exactly (`message_start`), the output is estimated from the text received (four characters per
+  token, so hidden thinking is missed), and the cost is marked incomplete. A call that times out
+  before anything arrives only marks the cost incomplete. (Until December 2026 none of these were
+  counted.)
 - Verified by `tests/test_budget.py`, including 10 concurrent submissions against a budget that
   fits 3 (exactly 3 accepted) on SQLite and 25 against 5 on PostgreSQL (CI runs a Postgres
   service), a job that stops mid-run when its top-up is refused, and reservation release on every

@@ -59,6 +59,7 @@ def build_services(
         budget=budget,
         transient_retries=settings.job_transient_retries,
         retry_delay_s=settings.job_retry_delay_s,
+        stage_token_limit=settings.stage_token_limit or None,
     )
     services = Services(
         settings=settings,

@@ -104,7 +104,7 @@ async def _usage(settings: Settings, principal: str | None, all_periods: bool) -
             f"{'unlimited' if limit is None else limit:>12} {row.model_calls:>7} {cost:>12}"
         )
     if any(row.unpriced_calls for row in rows):
-        print("* includes calls to models missing from the pricing table")  # noqa: T201
+        print("* includes calls whose cost is not fully known")  # noqa: T201
     return 0
 
 

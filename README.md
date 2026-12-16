@@ -100,7 +100,10 @@ Animated WebP (479 KB), with a shorter GIF for clients that cannot show WebP.</s
 - **Resumable jobs** ([ADR 0009](docs/adr/0009-resumable-jobs.md)): a stage that fails with a
   transient provider error (rate limit, overload, timeout, 5xx) requeues the job with exponential
   backoff, up to `JOB_TRANSIENT_RETRIES` times. The next attempt resumes at that stage, keeping
-  the artifacts of the stages that finished, so they are not paid for twice. A failed job can be
+  the artifacts of the stages that finished, so they are not paid for twice. Inside a stage every
+  model answer is saved as it arrives, and a resumed stage reuses it when it asks the same thing
+  again. A stage that keeps failing stops being retried once it
+  has used `STAGE_TOKEN_LIMIT` tokens. A failed job can be
   retried the same way (`POST /api/v1/jobs/{id}/retry`), and a job requeued by a worker shutdown
   keeps its finished stages too.
 - **Live progress over SSE**: the persisted event log is replayed, then followed live. Clients resume
@@ -351,6 +354,7 @@ All settings are environment variables (a `.env` file is read if present).
 | `MAX_ACTIVE_JOBS_PER_OWNER` | `3` | Queued and running jobs allowed per API key (`429` beyond) |
 | `MAX_REPAIR_ROUNDS` | `1` | Repair rounds after failed validation (0–3) |
 | `JOB_TRANSIENT_RETRIES` / `JOB_RETRY_DELAY_S` | `2` / `30` | Automatic retries after a transient provider error, resuming at the failed stage; first delay in seconds, doubling with ±20% jitter, capped at 10 minutes |
+| `STAGE_TOKEN_LIMIT` | `1000000` | Once the attempts at one stage have used this many tokens together, a transient failure is not retried automatically and the job fails with `stage_token_limit_exceeded` (`0` = unlimited). A stage that does not fail is never stopped. A manual retry starts again from zero |
 | `JOB_STALE_AFTER_S` | `300` | Running jobs without a heartbeat for this long are failed |
 | `MAX_GENERATED_FILES` / `MAX_FILE_BYTES` / `MAX_TOTAL_BYTES` | `200` / `512000` / `5000000` | Output limits |
 | `LOG_FORMAT` / `LOG_LEVEL` | `json` / `INFO` | `console` for human-friendly logs |
@@ -464,7 +468,9 @@ nothing and is never budgeted.
 Costs come from `src/autoswe/pricing.toml`: USD per million tokens for input, output, cache reads
 and 5-minute cache writes, taken from Anthropic's claude-api skill model table (prices cached
 2026-10-06) and its prompt-caching multipliers. A model missing from the table is counted but not
-priced, and its costs are reported as incomplete rather than estimated. `autoswe usage` prints
+priced, and its costs are reported as incomplete rather than estimated. A call that fails after
+the model started answering is counted too: the input exactly, the output estimated from the text
+that arrived, with the cost marked incomplete. `autoswe usage` prints
 the ledger for every principal.
 
 ## Publishing to GitHub
@@ -709,8 +715,9 @@ tests/                          # pytest suite
   the gVisor runtime option has not been run.
 - The eval recordings in the repository come from the offline provider. The harness, `--live` mode
   and the recording tool work with Claude, but no live recording has been made yet.
-- A job that resumes reruns the interrupted stage from its start: there is no checkpoint inside
-  a stage (e.g. between the coder's repair rounds).
+- A call that was in flight when a job was interrupted is asked, and billed, again: the SDK sends
+  no idempotency key that could recover its answer. If it timed out before anything arrived,
+  its tokens are unknown, and the job's cost is marked incomplete.
 
 ## Roadmap (future work, not implemented)
 
