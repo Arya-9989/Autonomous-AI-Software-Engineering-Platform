@@ -42,7 +42,13 @@ from autoswe.observability import (
     STAGE_DURATION,
     VALIDATION_ISSUES,
 )
-from autoswe.pipeline.agents import Agent, PipelineState, StageResult, default_agents
+from autoswe.pipeline.agents import (
+    Agent,
+    PipelineState,
+    StageResult,
+    default_agents,
+    prompt_version,
+)
 from autoswe.pipeline.artifacts import (
     STAGE_LABELS,
     ArchitectureSpec,
@@ -258,10 +264,11 @@ class Orchestrator:
         """Put the artifacts of the stages an earlier attempt completed back into ``state``.
 
         Walks the pipeline in order and stops at the first stage that did not succeed, or whose
-        stored artifact no longer validates (an upgrade changed its schema): that stage and every
-        later one run again, and their stale files are discarded.
+        stored artifact no longer validates (an upgrade changed its schema), or that ran with a
+        different prompt than today's (or an unknown one): that stage and every later one run
+        again, and their stale files are discarded.
         """
-        succeeded = {s.name for s in job.stages if s.status is StageStatus.SUCCEEDED}
+        succeeded = {s.name: s for s in job.stages if s.status is StageStatus.SUCCEEDED}
         restored: list[StageName] = []
         for agent in self._agents:
             stage = agent.stage
@@ -274,6 +281,13 @@ class Orchestrator:
                     state.architecture = ArchitectureSpec.model_validate(job.architecture)
             except ValidationError:
                 logger.warning("checkpoint no longer valid; rerunning", extra={"stage": stage})
+                break
+            if succeeded[stage.value].prompt_version != prompt_version(stage, state.stack):
+                logger.warning("stage prompt changed; rerunning", extra={"stage": stage})
+                await self._emit(
+                    job.id, "stage.log", stage=stage.value,
+                    message=f"The {stage.value} prompt changed since it ran; running it again",
+                )  # fmt: skip
                 break
             restored.append(stage)
         if not succeeded:
@@ -466,6 +480,7 @@ class Orchestrator:
                 job_id,
                 stage.value,
                 status=StageStatus.SUCCEEDED,
+                prompt_version=prompt_version(stage, state.stack),
                 finished_at=utcnow(),
                 summary=result.summary,
                 input_tokens=usage.input_tokens,

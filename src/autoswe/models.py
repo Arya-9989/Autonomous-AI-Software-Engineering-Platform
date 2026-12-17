@@ -173,6 +173,9 @@ class StageRun(Base):
     # Tokens used by every attempt at this stage, failed ones included (the columns above only
     # describe the attempt that succeeded). Checked against STAGE_TOKEN_LIMIT.
     spent_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    # Digest of the prompts and schemas the stage ran with; NULL until it succeeds, and on rows
+    # from before it was recorded (their output is rerun on a retry).
+    prompt_version: Mapped[str | None] = mapped_column(String(64))
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 

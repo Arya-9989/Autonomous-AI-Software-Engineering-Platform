@@ -47,6 +47,13 @@ requeued a job with a clean slate.
   that point into the pipeline state, discards files from any later stage, and records
   `job.resumed`. Then only the remaining stages run. The token and cost totals continue from the
   earlier attempts, which were billed.
+- **Prompt version** (added December 2026). A stage's stored output says nothing about the prompt
+  that produced it, so `stage_runs.prompt_version` records, when the stage succeeds, a SHA-256 of
+  the system prompts the agent uses for the job's stack (the reviewer: repair, review and test
+  repair) and the JSON schemas of its output models. `_restore` treats a succeeded stage whose
+  version differs from today's, or is NULL (a row from before the column), like an artifact that
+  no longer validates: it and every later stage run again, and the event log gets "The <stage>
+  prompt changed since it ran; running it again". There is no age limit on a stored stage.
 - **Checkpoints inside a stage** (added December 2026). The reviewer makes up to four calls with the
   default settings: three repair rounds, then the review. Each answer is saved in `stage_answers`
   the moment it arrives, in the same transaction as the job's token totals. When the stage runs
