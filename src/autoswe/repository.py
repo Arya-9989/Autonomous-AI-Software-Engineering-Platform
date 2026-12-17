@@ -230,11 +230,26 @@ class JobRepository:
         )
         return [tuple(row) for row in (await self.session.execute(query)).all()]  # type: ignore[misc]
 
-    async def discard_files(self, job_id: str, *, keep: set[str]) -> None:
-        """Delete the job's files produced by any stage outside ``keep``."""
+    async def discard_stages(self, job_id: str, *, keep: set[str]) -> None:
+        """Throw away what the stages outside ``keep`` produced, so none of it is reused.
+
+        Deletes their files and sets the ones that had succeeded back to pending, without the
+        results of that run (as when a stage is requeued), in one commit.
+        """
         await self.session.execute(
             delete(JobFile).where(JobFile.job_id == job_id, JobFile.stage.not_in(keep))
         )
+        await self.session.execute(
+            update(StageRun)
+            .where(
+                StageRun.job_id == job_id,
+                StageRun.name.not_in(keep),
+                StageRun.status == StageStatus.SUCCEEDED,
+            )
+            .values(status=StageStatus.PENDING, summary=None, started_at=None, finished_at=None,
+                    prompt_version=None, input_tokens=0, output_tokens=0,
+                    cache_read_input_tokens=0, cache_creation_input_tokens=0, cost_microusd=0)
+        )  # fmt: skip
         await self.session.commit()
 
     async def get_file(self, job_id: str, path: str) -> JobFile | None:

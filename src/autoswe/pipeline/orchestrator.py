@@ -301,7 +301,7 @@ class Orchestrator:
                         path=file.path, content=file.content, description=file.description
                     )
                     state.file_origin[file.path] = StageName(file.stage)
-            await repo.discard_files(job.id, keep=keep)
+            await repo.discard_stages(job.id, keep=keep)
         return restored
 
     def _retry_delay(self, attempt: int) -> float:
