@@ -528,7 +528,7 @@ development its Docker image was also built and run, and it reported `healthy`.
 
 ```bash
 uv run ruff check . && uv run ruff format --check . && uv run mypy   # lint, format, strict types
-uv run pytest -q --cov --cov-report=term                              # 500 tests, coverage gate 95.5%
+uv run pytest -q --cov --cov-report=term                              # 512 tests, coverage gate 95.5%
 cd frontend && npm run lint && npm run typecheck && npm test && npm run build   # 43 unit tests
 npm run e2e        # in frontend/, after the build: 34 Playwright + axe tests on the real stack
 ```
