@@ -100,7 +100,10 @@ Animated WebP (479 KB), with a shorter GIF for clients that cannot show WebP.</s
 - **Resumable jobs** ([ADR 0009](docs/adr/0009-resumable-jobs.md)): a stage that fails with a
   transient provider error (rate limit, overload, timeout, 5xx) requeues the job with exponential
   backoff, up to `JOB_TRANSIENT_RETRIES` times. The next attempt resumes at that stage, keeping
-  the artifacts of the stages that finished, so they are not paid for twice. Inside a stage every
+  the artifacts of the stages that finished, so they are not paid for twice. A finished stage is
+  reused only if its prompt is unchanged: each stage stores a digest of its system prompts and
+  output schemas, and a stage whose digest differs (after an upgrade) or is missing runs again,
+  with every later stage. Inside a stage every
   model answer is saved as it arrives, and a resumed stage reuses it when it asks the same thing
   again. A stage that keeps failing stops being retried once it
   has used `STAGE_TOKEN_LIMIT` tokens. A failed job can be
@@ -525,7 +528,7 @@ development its Docker image was also built and run, and it reported `healthy`.
 
 ```bash
 uv run ruff check . && uv run ruff format --check . && uv run mypy   # lint, format, strict types
-uv run pytest -q --cov --cov-report=term                              # 500 tests, coverage gate 95.5%
+uv run pytest -q --cov --cov-report=term                              # 513 tests, coverage gate 95.5%
 cd frontend && npm run lint && npm run typecheck && npm test && npm run build   # 43 unit tests
 npm run e2e        # in frontend/, after the build: 34 Playwright + axe tests on the real stack
 ```

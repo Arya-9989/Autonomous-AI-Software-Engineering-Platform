@@ -7,10 +7,14 @@ stateless and know nothing about persistence or transport; the orchestrator hand
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol
+
+from pydantic import BaseModel
 
 from autoswe.llm.base import LLMProvider, LLMRequest, TokenUsage
 from autoswe.pipeline import prompts
@@ -493,6 +497,32 @@ def _describe(report: ValidationReport) -> str:
         f"Validated {report.files_checked} files: {len(report.errors)} error(s), "
         f"{warnings} warning(s)"
     )
+
+
+# What decides each stage's model requests: its system prompts and its output schemas.
+_STAGE_PROMPTS: dict[StageName, tuple[tuple[str, ...], tuple[type[BaseModel], ...]]] = {
+    StageName.ANALYZE: (("analyst",), (Requirements,)),
+    StageName.ARCHITECT: (("architect",), (ArchitectureSpec,)),
+    StageName.IMPLEMENT: (("coder",), (FileBundle,)),
+    StageName.DEVOPS: (("devops",), (FileBundle,)),
+    StageName.REVIEW: (("repair", "reviewer", "test_repair"), (FileBundle, ReviewReport)),
+}
+
+
+def prompt_version(stage: StageName, stack: Stack) -> str:
+    """SHA-256 of the system prompts and output schemas ``stage`` asks the model with.
+
+    Saved with a finished stage so a retry can tell its output came from a different prompt.
+    """
+    roles, schemas = _STAGE_PROMPTS[stage]
+    payload = json.dumps(
+        {
+            "system": [prompts.system(role, stack) for role in roles],
+            "schema": [schema.model_json_schema() for schema in schemas],
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def default_agents() -> list[Agent]:

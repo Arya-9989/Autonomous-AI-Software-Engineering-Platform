@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select, update
 
 from autoswe.checkpoints import StageCheckpoints
+from autoswe.events import JobNotifier
 from autoswe.llm.base import (
     LLMConfigurationError,
     LLMOutputError,
@@ -23,11 +24,23 @@ from autoswe.llm.base import (
 )
 from autoswe.llm.offline import OfflineProvider
 from autoswe.metering import MeteredProvider
-from autoswe.models import Job, JobStatus, PrincipalUsage, StageAnswer, utcnow
-from autoswe.pipeline.artifacts import FileBundle, RepairRequest, ReviewReport
+from autoswe.models import (
+    Job,
+    JobStatus,
+    PrincipalUsage,
+    StageAnswer,
+    StageRun,
+    StageStatus,
+    utcnow,
+)
+from autoswe.pipeline import prompts
+from autoswe.pipeline.agents import PipelineState, prompt_version
+from autoswe.pipeline.artifacts import FileBundle, RepairRequest, ReviewReport, StageName
 from autoswe.pipeline.orchestrator import Orchestrator
+from autoswe.pipeline.validation import Limits
 from autoswe.pricing import PricingTable
 from autoswe.repository import BudgetRefusedError, JobRepository, Reservation
+from autoswe.stacks import Stack
 from tests.conftest import ALICE, BOB, AppHarness, HarnessFactory
 from tests.fakes import PricedProvider, ScriptedProvider, registry_with
 
@@ -239,6 +252,135 @@ async def test_a_checkpoint_that_no_longer_validates_is_rerun(
     job = await harness.wait_for(job_id, {"succeeded", "failed"})
     assert job["status"] == "succeeded", job["error"]
     assert provider.calls.count("analyst") == 2  # its stored requirements could not be used
+
+
+# --- prompt version: a finished stage is only reused if its prompt has not changed ---------------
+
+
+async def _failed_at_devops(harness_factory: HarnessFactory) -> tuple[Any, AppHarness, str]:
+    provider = ScriptedProvider({"devops": _flaky(1)})
+    harness = await harness_factory(registry=registry_with(provider), job_transient_retries=0)
+    job_id = (await harness.submit())["id"]
+    assert (await harness.wait_for(job_id, {"succeeded", "failed"}))["status"] == "failed"
+    return provider, harness, job_id
+
+
+async def _set_version(harness: AppHarness, job_id: str, stage: str, version: str | None) -> None:
+    async with harness.app.state.services.db.session() as session:
+        await session.execute(
+            update(StageRun)
+            .where(StageRun.job_id == job_id, StageRun.name == stage)
+            .values(prompt_version=version)
+        )
+        await session.commit()
+
+
+async def _retry(harness: AppHarness, job_id: str) -> dict[str, Any]:
+    response = await harness.client.post(f"/api/v1/jobs/{job_id}/retry", headers=ALICE)
+    assert response.status_code == 202
+    job = await harness.wait_for(job_id, {"succeeded", "failed"})
+    assert job["status"] == "succeeded", job["error"]
+    return job
+
+
+async def test_a_stage_stores_the_prompt_version_it_ran_with(
+    harness_factory: HarnessFactory,
+) -> None:
+    _, harness, job_id = await _failed_at_devops(harness_factory)
+    async with harness.app.state.services.db.session() as session:
+        rows = (await session.execute(select(StageRun).where(StageRun.job_id == job_id))).scalars()
+        versions = {row.name: (row.status.value, row.prompt_version) for row in rows}
+    for stage in ("analyze", "architect", "implement"):
+        assert versions[stage] == ("succeeded", prompt_version(StageName(stage), Stack.PYTHON))
+    assert versions["devops"][1] is None  # it failed: nothing to reuse
+
+
+async def test_unchanged_prompts_restore_every_finished_stage(
+    harness_factory: HarnessFactory,
+) -> None:
+    provider, harness, job_id = await _failed_at_devops(harness_factory)
+    await _retry(harness, job_id)
+    for agent in ("analyst", "architect", "coder"):
+        assert provider.calls.count(agent) == 1, agent
+    assert provider.calls.count("devops") == 2
+
+
+async def test_a_changed_prompt_reruns_that_stage_and_the_later_ones(
+    harness_factory: HarnessFactory,
+) -> None:
+    provider, harness, job_id = await _failed_at_devops(harness_factory)
+    await _set_version(harness, job_id, "architect", "0" * 64)
+    await _retry(harness, job_id)
+    assert provider.calls.count("analyst") == 1  # earlier stage restored
+    assert provider.calls.count("architect") == 2
+    assert provider.calls.count("coder") == 2  # later stages depend on it
+    events = await _events(harness, job_id)
+    notes = [
+        p["message"] for kind, p in events if kind == "stage.log" and "changed" in p["message"]
+    ]
+    assert notes == ["The architect prompt changed since it ran; running it again"]
+
+
+async def test_a_stage_without_a_stored_version_is_rerun(
+    harness_factory: HarnessFactory,
+) -> None:
+    provider, harness, job_id = await _failed_at_devops(harness_factory)
+    await _set_version(harness, job_id, "implement", None)  # a row from before versions existed
+    await _retry(harness, job_id)
+    assert provider.calls.count("analyst") == provider.calls.count("architect") == 1
+    assert provider.calls.count("coder") == 2
+
+
+async def test_stages_after_a_stop_are_reset_so_a_later_attempt_does_not_restore_them(
+    harness_factory: HarnessFactory,
+) -> None:
+    provider, harness, job_id = await _failed_at_devops(harness_factory)
+    db = harness.app.state.services.db
+    orchestrator = Orchestrator(db, registry_with(provider), JobNotifier(), limits=Limits())
+
+    async def restore() -> list[StageName]:
+        async with db.session() as session:
+            job = await JobRepository(session).get(job_id)
+        assert job is not None
+        return await orchestrator._restore(job, PipelineState(spec=job.spec, stack=Stack.PYTHON))
+
+    await _set_version(harness, job_id, "architect", "0" * 64)
+    assert await restore() == [StageName.ANALYZE]  # architect's prompt changed: it reruns
+    # The architect reruns and succeeds, then the worker stops before implement starts.
+    async with db.session() as session:
+        await session.execute(
+            update(StageRun)
+            .where(StageRun.job_id == job_id, StageRun.name == "architect")
+            .values(
+                status=StageStatus.SUCCEEDED,
+                prompt_version=prompt_version(StageName.ARCHITECT, Stack.PYTHON),
+            )
+        )
+        await session.commit()
+    assert await restore() == [StageName.ANALYZE, StageName.ARCHITECT]  # not implement
+    async with db.session() as session:
+        rows = (await session.execute(select(StageRun).where(StageRun.job_id == job_id))).scalars()
+        implement = next(row for row in rows if row.name == "implement")
+    assert implement.status is StageStatus.PENDING and implement.prompt_version is None
+
+
+def test_the_prompt_version_is_stable_and_follows_the_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before = {stage: prompt_version(stage, Stack.PYTHON) for stage in StageName}
+    assert before == {stage: prompt_version(stage, Stack.PYTHON) for stage in StageName}
+    assert all(len(version) == 64 for version in before.values())
+    assert prompt_version(StageName.IMPLEMENT, Stack.GO) != before[StageName.IMPLEMENT]
+    try:
+        monkeypatch.setattr(prompts, "REPAIR", prompts.REPAIR + "\nBe terse.")
+        monkeypatch.setitem(prompts._PYTHON, "repair", prompts.REPAIR)
+        prompts.system.cache_clear()  # prompts.system caches by role
+        after = {stage: prompt_version(stage, Stack.PYTHON) for stage in StageName}
+        assert after.pop(StageName.REVIEW) != before.pop(StageName.REVIEW)  # a reviewer prompt
+        assert after == before  # no other stage uses it
+    finally:  # the cache must not keep the patched prompt for later tests
+        monkeypatch.undo()
+        prompts.system.cache_clear()
 
 
 def test_backoff_doubles_with_jitter_and_is_capped() -> None:
