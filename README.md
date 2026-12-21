@@ -721,8 +721,6 @@ tests/                          # pytest suite
 - A call that was in flight when a job was interrupted is asked, and billed, again: the SDK sends
   no idempotency key that could recover its answer. If it timed out before anything arrived,
   its tokens are unknown, and the job's cost is marked incomplete.
-- A resumed reviewer pays for its final review call again even when the answer was saved, because
-  its prompt lists the files in a different order after a resume (ADR 0009).
 
 ## Roadmap (future work, not implemented)
 

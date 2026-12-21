@@ -106,9 +106,8 @@ requeued a job with a clean slate.
     under an unfinished stage (a retry would delete it, and the file it replaced with it).
 - The interrupted stage runs again from its start, but only the calls without a saved answer are
   made. Sandbox runs are repeated; they cost no tokens.
-- A resumed reviewer asks its final question again even when the answer was saved: its prompt
-  lists the files in the order they were added, and a resume reloads them by path. Sorting the
-  list changes every recorded eval prompt, so it waits for a re-record with the Docker sandbox.
+- The reviewer's prompt lists the project's files by path, the order a resume reloads them in,
+  so a resumed reviewer gets its own saved answer back instead of asking again.
 - The call that was in flight is paid for again. The SDK sends no idempotency key, and a
   request ID only comes back with the response, so its answer cannot be recovered.
 - A `queued` job may have run before: its stages, `retries` and event log show the earlier
