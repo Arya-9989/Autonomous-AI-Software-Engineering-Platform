@@ -4,7 +4,7 @@
  "source": "offline-provider",
  "provenance": "Synthesized by AutoSWE's deterministic offline provider (heuristics and templates). This is NOT output from Claude or any other model; it exercises the harness and pins the offline pipeline's behaviour. Re-record with --source anthropic for model output.",
  "model": "offline-templates-v1",
- "recorded_at": "2026-10-23T00:43:16Z",
+ "recorded_at": "2026-12-21T13:26:17Z",
  "autoswe_version": "0.1.0",
  "sandbox": "docker",
  "calls": [
@@ -573,7 +573,7 @@
   },
   {
    "agent": "reviewer",
-   "request_sha256": "1d06b3b3bc735b05a9352caa08dd6f3cce8c5db3660df93cd0e117afa3a74379",
+   "request_sha256": "02df81a672ce08818a9eb13c90f3df83fdb801c28b4bd13e26975c071b01220e",
    "model": "offline-templates-v1",
    "usage": {},
    "output": {

@@ -35,7 +35,13 @@ from autoswe.models import (
 )
 from autoswe.pipeline import prompts
 from autoswe.pipeline.agents import PipelineState, prompt_version
-from autoswe.pipeline.artifacts import FileBundle, RepairRequest, ReviewReport, StageName
+from autoswe.pipeline.artifacts import (
+    FileBundle,
+    GeneratedFile,
+    RepairRequest,
+    ReviewReport,
+    StageName,
+)
 from autoswe.pipeline.orchestrator import Orchestrator
 from autoswe.pipeline.validation import Limits
 from autoswe.pricing import PricingTable
@@ -464,10 +470,7 @@ async def test_a_crash_while_saving_a_finished_stage_loses_nothing_and_reruns_fo
     job = await harness.wait_for(job_id, {"succeeded", "failed"})
 
     assert job["status"] == "succeeded", job["error"]
-    # The repair came from the checkpoint. shortcut: the reviewer's own last call is asked again,
-    # because its prompt lists files in the order they were added and a resume reloads them by
-    # path; sorting that list changes every recorded eval prompt, so it waits for a re-record.
-    assert provider.calls[len(paid) :] == ["reviewer"]
+    assert provider.calls == paid  # every answer came from the checkpoint: no new model calls
     main = await harness.client.get(f"/api/v1/jobs/{job_id}/files/app/main.py", headers=ALICE)
     assert "VALUE = 1" in main.text
     assert await _saved_answers(harness) == 0
@@ -479,6 +482,19 @@ async def test_a_crash_while_saving_a_finished_stage_loses_nothing_and_reruns_fo
         return sorted(f["path"] for f in files.json())
 
     assert await paths(job_id) == await paths(clean["id"])  # as if it had never crashed
+
+
+def test_validation_does_not_depend_on_the_order_files_were_added() -> None:
+    # A live run adds files stage by stage; a resumed run reloads them by path. The report goes
+    # into the reviewer's prompt, so both orders must give the identical report.
+    broken = [GeneratedFile(path=p, content="def broken(:\n") for p in ("z.py", "a.py")]
+    reports = []
+    for files in (broken, broken[::-1]):
+        state = PipelineState(spec="x")
+        state.files = {f.path: f for f in files}
+        reports.append(state.validate().model_dump())
+    assert reports[0] == reports[1]
+    assert len(reports[0]["issues"]) >= 2
 
 
 async def test_a_saved_answer_is_not_reused_for_a_different_request(

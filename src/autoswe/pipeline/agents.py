@@ -102,7 +102,9 @@ class PipelineState:
         return accepted, dropped
 
     def validate(self) -> ValidationReport:
-        report = validate_project(list(self.files.values()), self.architecture, self.stack)
+        # By path, like the reviewer's file list: the report goes into its prompt.
+        files = [self.files[path] for path in sorted(self.files)]
+        report = validate_project(files, self.architecture, self.stack)
         report = report.model_copy(update={"issues": [*self.rejected, *report.issues]})
         self.validation = report
         return report
@@ -350,7 +352,12 @@ class Reviewer:
                     architecture=architecture.model_dump(),
                     validation=report.model_dump(),
                     tests=tests.brief() if tests is not None else "not executed",
-                    files=[f.model_dump(include={"path", "content"}) for f in state.files.values()],
+                    # By path: a resumed job reloads files in that order, and an answer saved
+                    # by an earlier attempt is reused only for the identical request.
+                    files=[
+                        state.files[path].model_dump(include={"path", "content"})
+                        for path in sorted(state.files)
+                    ],
                 ),
                 output_type=ReviewReport,
                 context={
