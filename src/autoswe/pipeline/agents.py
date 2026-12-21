@@ -102,7 +102,9 @@ class PipelineState:
         return accepted, dropped
 
     def validate(self) -> ValidationReport:
-        report = validate_project(list(self.files.values()), self.architecture, self.stack)
+        # By path, like the reviewer's file list: the report goes into its prompt.
+        files = [self.files[path] for path in sorted(self.files)]
+        report = validate_project(files, self.architecture, self.stack)
         report = report.model_copy(update={"issues": [*self.rejected, *report.issues]})
         self.validation = report
         return report
