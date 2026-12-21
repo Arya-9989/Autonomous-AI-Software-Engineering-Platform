@@ -105,8 +105,9 @@ Animated WebP (479 KB), with a shorter GIF for clients that cannot show WebP.</s
   output schemas, and a stage whose digest differs (after an upgrade) or is missing runs again,
   with every later stage. Inside a stage every
   model answer is saved as it arrives, and a resumed stage reuses it when it asks the same thing
-  again. A stage that keeps failing stops being retried once it
-  has used `STAGE_TOKEN_LIMIT` tokens. A failed job can be
+  again. A finished stage is saved in one transaction (its files, artifacts and "done" mark), so
+  a crash part-way can't leave half of it behind. A stage that keeps failing stops being retried
+  once it has used `STAGE_TOKEN_LIMIT` tokens. A failed job can be
   retried the same way (`POST /api/v1/jobs/{id}/retry`), and a job requeued by a worker shutdown
   keeps its finished stages too.
 - **Live progress over SSE**: the persisted event log is replayed, then followed live. Clients resume
@@ -528,7 +529,7 @@ development its Docker image was also built and run, and it reported `healthy`.
 
 ```bash
 uv run ruff check . && uv run ruff format --check . && uv run mypy   # lint, format, strict types
-uv run pytest -q --cov --cov-report=term                              # 513 tests, coverage gate 95.5%
+uv run pytest -q --cov --cov-report=term                              # 515 tests, coverage gate 95.5%
 cd frontend && npm run lint && npm run typecheck && npm test && npm run build   # 43 unit tests
 npm run e2e        # in frontend/, after the build: 34 Playwright + axe tests on the real stack
 ```
