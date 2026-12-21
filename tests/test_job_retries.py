@@ -435,6 +435,52 @@ async def test_a_resumed_reviewer_does_not_pay_for_its_repair_again(
     assert await _saved_answers(harness) == 0  # the finished stage is the checkpoint now
 
 
+async def test_a_crash_while_saving_a_finished_stage_loses_nothing_and_reruns_for_free(
+    harness_factory: HarnessFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The reviewer's repair replaces the coder's app/main.py. Saved in separate commits, a crash
+    # after the files but before "done" left the repair filed under an unfinished stage, and the
+    # retry deleted it: the coder's file was gone and the rerun reviewed a different project.
+    original = JobRepository.update_stage
+    crashed: list[str] = []
+
+    async def crash_once(self: JobRepository, job_id: str, stage: str, **values: Any) -> None:
+        if stage == "review" and values.get("status") is StageStatus.SUCCEEDED and not crashed:
+            crashed.append(stage)
+            raise ConnectionError("worker lost its database connection")
+        await original(self, job_id, stage, **values)
+
+    monkeypatch.setattr(JobRepository, "update_stage", crash_once)
+    provider = ScriptedProvider({"coder": _broken_code, "coder.repair": _repair})
+    harness = await harness_factory(registry=registry_with(provider), job_transient_retries=0)
+    job_id = (await harness.submit())["id"]
+    failed = await harness.wait_for(job_id, {"succeeded", "failed"})
+    assert crashed and failed["status"] == "failed"
+    assert next(s for s in failed["stages"] if s["name"] == "review")["status"] != "succeeded"
+    paid = list(provider.calls)
+    assert paid.count("coder.repair") == 1 and paid.count("reviewer") == 1
+
+    await harness.client.post(f"/api/v1/jobs/{job_id}/retry", headers=ALICE)
+    job = await harness.wait_for(job_id, {"succeeded", "failed"})
+
+    assert job["status"] == "succeeded", job["error"]
+    # The repair came from the checkpoint. shortcut: the reviewer's own last call is asked again,
+    # because its prompt lists files in the order they were added and a resume reloads them by
+    # path; sorting that list changes every recorded eval prompt, so it waits for a re-record.
+    assert provider.calls[len(paid) :] == ["reviewer"]
+    main = await harness.client.get(f"/api/v1/jobs/{job_id}/files/app/main.py", headers=ALICE)
+    assert "VALUE = 1" in main.text
+    assert await _saved_answers(harness) == 0
+    clean = await harness.wait_for((await harness.submit())["id"], {"succeeded", "failed"})
+    assert clean["status"] == "succeeded"
+
+    async def paths(job: str) -> list[str]:
+        files = await harness.client.get(f"/api/v1/jobs/{job}/files", headers=ALICE)
+        return sorted(f["path"] for f in files.json())
+
+    assert await paths(job_id) == await paths(clean["id"])  # as if it had never crashed
+
+
 async def test_a_saved_answer_is_not_reused_for_a_different_request(
     harness_factory: HarnessFactory,
 ) -> None:

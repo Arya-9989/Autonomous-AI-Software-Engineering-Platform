@@ -460,9 +460,12 @@ class Orchestrator:
         usage: TokenUsage,
         total: TokenUsage,
     ) -> None:
+        # One transaction: a crash part-way must not leave this stage's files saved (they replace
+        # earlier stages' copies) while the stage still looks unfinished, or a retry deletes them.
         async with self._db.session() as session:
             repo = JobRepository(session)
-            await repo.upsert_files(job_id, (state.files[p] for p in result.files), stage.value)
+            files = (state.files[p] for p in result.files)
+            await repo.upsert_files(job_id, files, stage.value, commit=False)
             artifacts: dict[str, Any] = usage_columns(total)
             if stage is StageName.ANALYZE and state.requirements:
                 artifacts["requirements"] = state.requirements.model_dump()
@@ -475,10 +478,11 @@ class Orchestrator:
                 if state.review:
                     artifacts["review"] = state.review.model_dump()
                 artifacts["test_report"] = state.test_report()
-            await repo.update_job(job_id, **artifacts)
+            await repo.update_job(job_id, commit=False, **artifacts)
             await repo.update_stage(
                 job_id,
                 stage.value,
+                commit=False,
                 status=StageStatus.SUCCEEDED,
                 prompt_version=prompt_version(stage, state.stack),
                 finished_at=utcnow(),
@@ -489,7 +493,8 @@ class Orchestrator:
                 cache_creation_input_tokens=usage.cache_creation_input_tokens,
                 cost_microusd=usage.cost_microusd,
             )
-            await repo.clear_answers(job_id)
+            await repo.clear_answers(job_id, commit=False)
+            await session.commit()
         await self._emit(
             job_id,
             "stage.completed",

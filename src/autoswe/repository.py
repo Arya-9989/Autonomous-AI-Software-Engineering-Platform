@@ -344,19 +344,23 @@ class JobRepository:
     async def _release(self, job_id: str) -> None:
         await UsageRepository(self.session).release(job_id)
 
-    async def update_job(self, job_id: str, **values: Any) -> None:
+    async def update_job(self, job_id: str, *, commit: bool = True, **values: Any) -> None:
         await self.session.execute(
             update(Job).where(Job.id == job_id).values(updated_at=utcnow(), **values)
         )
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
 
-    async def update_stage(self, job_id: str, stage: str, **values: Any) -> None:
+    async def update_stage(
+        self, job_id: str, stage: str, *, commit: bool = True, **values: Any
+    ) -> None:
         await self.session.execute(
             update(StageRun)
             .where(StageRun.job_id == job_id, StageRun.name == stage)
             .values(**values)
         )
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
 
     async def stage_progress(self, job_id: str, stage: str) -> tuple[int, Sequence[StageAnswer]]:
         """Tokens spent on the stage so far, and the answers earlier attempts saved."""
@@ -396,10 +400,11 @@ class JobRepository:
             self.session.add(answer)
         await self.session.commit()
 
-    async def clear_answers(self, job_id: str) -> None:
+    async def clear_answers(self, job_id: str, *, commit: bool = True) -> None:
         """Only the stage in progress has saved answers, so this is always that stage's."""
         await self.session.execute(delete(StageAnswer).where(StageAnswer.job_id == job_id))
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
 
     async def skip_pending_stages(self, job_id: str) -> None:
         await self.session.execute(
@@ -412,7 +417,9 @@ class JobRepository:
         )
         await self.session.commit()
 
-    async def upsert_files(self, job_id: str, files: Iterable[GeneratedFile], stage: str) -> None:
+    async def upsert_files(
+        self, job_id: str, files: Iterable[GeneratedFile], stage: str, *, commit: bool = True
+    ) -> None:
         batch = list(files)
         if not batch:
             return
@@ -431,7 +438,8 @@ class JobRepository:
             )
             for file in batch
         )
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
 
     async def _requeue(self, job_id: str, from_status: JobStatus, **values: Any) -> bool:
         """Move a ``from_status`` job back to ``queued``, keeping every stage that succeeded.

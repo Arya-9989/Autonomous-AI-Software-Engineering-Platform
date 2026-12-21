@@ -100,9 +100,15 @@ requeued a job with a clean slate.
   - the shutdown requeue keeping the analyst's and architect's work;
   - a reviewer that fails after a repair round: the repair is reused, not paid for again;
   - a saved answer that does not match the new request, which is asked again;
-  - a stage that keeps losing its connection, stopped by the stage token limit.
+  - a stage that keeps losing its connection, stopped by the stage token limit;
+  - a crash while a finished stage is being saved: its files, artifacts, "done" mark and the
+    clearing of its saved answers are one transaction, so a reviewer's repair is never filed
+    under an unfinished stage (a retry would delete it, and the file it replaced with it).
 - The interrupted stage runs again from its start, but only the calls without a saved answer are
   made. Sandbox runs are repeated; they cost no tokens.
+- A resumed reviewer asks its final question again even when the answer was saved: its prompt
+  lists the files in the order they were added, and a resume reloads them by path. Sorting the
+  list changes every recorded eval prompt, so it waits for a re-record with the Docker sandbox.
 - The call that was in flight is paid for again. The SDK sends no idempotency key, and a
   request ID only comes back with the response, so its answer cannot be recovered.
 - A `queued` job may have run before: its stages, `retries` and event log show the earlier
