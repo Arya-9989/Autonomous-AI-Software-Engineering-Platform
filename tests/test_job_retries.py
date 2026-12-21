@@ -464,10 +464,7 @@ async def test_a_crash_while_saving_a_finished_stage_loses_nothing_and_reruns_fo
     job = await harness.wait_for(job_id, {"succeeded", "failed"})
 
     assert job["status"] == "succeeded", job["error"]
-    # The repair came from the checkpoint. shortcut: the reviewer's own last call is asked again,
-    # because its prompt lists files in the order they were added and a resume reloads them by
-    # path; sorting that list changes every recorded eval prompt, so it waits for a re-record.
-    assert provider.calls[len(paid) :] == ["reviewer"]
+    assert provider.calls == paid  # every answer came from the checkpoint: no new model calls
     main = await harness.client.get(f"/api/v1/jobs/{job_id}/files/app/main.py", headers=ALICE)
     assert "VALUE = 1" in main.text
     assert await _saved_answers(harness) == 0

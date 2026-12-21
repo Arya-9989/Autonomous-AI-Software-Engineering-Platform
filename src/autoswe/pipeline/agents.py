@@ -350,7 +350,12 @@ class Reviewer:
                     architecture=architecture.model_dump(),
                     validation=report.model_dump(),
                     tests=tests.brief() if tests is not None else "not executed",
-                    files=[f.model_dump(include={"path", "content"}) for f in state.files.values()],
+                    # By path: a resumed job reloads files in that order, and an answer saved
+                    # by an earlier attempt is reused only for the identical request.
+                    files=[
+                        state.files[path].model_dump(include={"path", "content"})
+                        for path in sorted(state.files)
+                    ],
                 ),
                 output_type=ReviewReport,
                 context={
