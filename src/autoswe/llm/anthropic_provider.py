@@ -33,6 +33,7 @@ from autoswe.llm.base import (
     LLMRequest,
     LLMResponse,
     LLMTransientError,
+    LLMTruncatedError,
     TokenUsage,
 )
 
@@ -190,12 +191,12 @@ class AnthropicProvider:
             category = getattr(details, "category", None) if details else None
             raise LLMRefusalError(f"Model declined the {request.agent} task (category={category})")
         if message.stop_reason == "max_tokens":
-            raise LLMOutputError(
+            raise LLMTruncatedError(
                 f"{request.agent} output hit max_tokens={self._max_tokens}; raise "
                 "ANTHROPIC_MAX_TOKENS or simplify the spec"
             )
         if message.stop_reason == "model_context_window_exceeded":
-            raise LLMOutputError(
+            raise LLMTruncatedError(
                 f"{request.agent} ran out of the model's context window; simplify the spec"
             )
 

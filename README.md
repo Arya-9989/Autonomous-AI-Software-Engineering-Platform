@@ -119,7 +119,7 @@ Animated WebP (479 KB), with a shorter GIF for clients that cannot show WebP.</s
   account or organisation, commits the project on an `autoswe/<job>` branch and opens a pull
   request. It never writes to an existing repository; the token is never logged or stored.
 - **Observability**: Prometheus `/metrics` (HTTP latency by route template, jobs, stage durations,
-  LLM tokens and cost, budget rejections, validation issues), structured JSON logs carrying
+  stage failures by reason, LLM tokens and cost, budget rejections, validation issues), structured JSON logs carrying
   `request_id`, `job_id`, `trace_id` and `span_id`, `/healthz` and `/readyz` probes, and
   **OpenTelemetry tracing** ([ADR 0004](docs/adr/0004-opentelemetry-tracing.md)): one trace per
   job, from the submitting request across the queue to a span per agent stage, model call

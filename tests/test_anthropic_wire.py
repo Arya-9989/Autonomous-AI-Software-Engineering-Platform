@@ -30,6 +30,7 @@ from autoswe.llm.base import (
     LLMRefusalError,
     LLMRequest,
     LLMTransientError,
+    LLMTruncatedError,
     TokenUsage,
 )
 from autoswe.pipeline.artifacts import ReviewReport
@@ -337,7 +338,7 @@ async def test_refusal_without_details_is_still_a_refusal() -> None:
 
 async def test_max_tokens_is_reported_as_truncation() -> None:
     body = _message_start() + _text_block(0, '{"summary": "o') + _message_end("max_tokens")
-    with pytest.raises(LLMOutputError, match="max_tokens"):
+    with pytest.raises(LLMTruncatedError, match="max_tokens"):
         await _provider(Transport(body)).generate(REQUEST)
 
 
@@ -347,7 +348,7 @@ async def test_context_window_exhaustion_is_reported_as_such() -> None:
         + _text_block(0, '{"summary": "o')
         + _message_end("model_context_window_exceeded")
     )
-    with pytest.raises(LLMOutputError, match="context window"):
+    with pytest.raises(LLMTruncatedError, match="context window"):
         await _provider(Transport(body)).generate(REQUEST)
 
 

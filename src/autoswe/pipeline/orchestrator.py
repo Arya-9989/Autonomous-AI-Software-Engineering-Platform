@@ -40,6 +40,7 @@ from autoswe.observability import (
     JOBS_FINISHED,
     JOBS_RUNNING,
     STAGE_DURATION,
+    STAGE_FAILURES,
     VALIDATION_ISSUES,
 )
 from autoswe.pipeline.agents import (
@@ -385,6 +386,7 @@ class Orchestrator:
             result = await agent.run(state, calls, log)
         except LLMError as exc:
             self._observe(stage, llm.name, "error", started)
+            STAGE_FAILURES.labels(stage.value, llm.name, exc.reason).inc()
             await self._persist_usage(job_id, llm)
             code = getattr(exc, "code", None)
             mark_error(span, exc, code or type(exc).__name__)
@@ -406,6 +408,7 @@ class Orchestrator:
         except Exception as exc:
             logger.exception("stage crashed", extra={"stage": stage.value})
             self._observe(stage, llm.name, "error", started)
+            STAGE_FAILURES.labels(stage.value, llm.name, "crash").inc()
             await self._persist_usage(job_id, llm)
             # A saved answer may be what crashed it: a retry must ask again, not replay it.
             await self._clear_answers(job_id)

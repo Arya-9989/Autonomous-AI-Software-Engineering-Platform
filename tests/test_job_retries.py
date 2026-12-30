@@ -11,6 +11,7 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy import func, select, update
 
+from autoswe.budget import TokenBudgetExceededError
 from autoswe.checkpoints import StageCheckpoints
 from autoswe.events import JobNotifier
 from autoswe.llm.base import (
@@ -20,6 +21,7 @@ from autoswe.llm.base import (
     LLMRequest,
     LLMResponse,
     LLMTransientError,
+    LLMTruncatedError,
     TokenUsage,
 )
 from autoswe.llm.offline import OfflineProvider
@@ -33,6 +35,7 @@ from autoswe.models import (
     StageStatus,
     utcnow,
 )
+from autoswe.observability import REGISTRY
 from autoswe.pipeline import prompts
 from autoswe.pipeline.agents import PipelineState, prompt_version
 from autoswe.pipeline.artifacts import (
@@ -536,6 +539,30 @@ async def test_saved_answers_survive_unless_they_may_be_the_problem(
     await harness.client.post(f"/api/v1/jobs/{job_id}/retry", headers=ALICE)
     assert (await harness.wait_for(job_id, {"succeeded", "failed"}))["status"] == "succeeded"
     assert provider.calls.count("coder.repair") == 2 - kept
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (LLMTransientError, "transient"), (LLMConfigurationError, "configuration"),
+        (LLMRefusalError, "refusal"), (LLMOutputError, "invalid_output"),
+        (LLMTruncatedError, "truncated"), (TokenBudgetExceededError, "budget"),
+        (RuntimeError, "crash"),
+    ],
+)  # fmt: skip
+async def test_a_failed_stage_is_counted_by_reason(
+    harness_factory: HarnessFactory, error: type[Exception], reason: str
+) -> None:
+    def count() -> float:
+        labels = {"stage": "architect", "provider": provider.name, "reason": reason}
+        return REGISTRY.get_sample_value("autoswe_stage_failures_total", labels) or 0
+
+    provider = ScriptedProvider({"architect": _flaky(1, error)})
+    harness = await harness_factory(registry=registry_with(provider), job_transient_retries=0)
+    before = count()
+    job = await harness.wait_for((await harness.submit())["id"], {"succeeded", "failed"})
+    assert job["status"] == "failed"
+    assert count() == before + 1
 
 
 async def test_failed_calls_are_billed_and_one_stage_cannot_spend_everything(
