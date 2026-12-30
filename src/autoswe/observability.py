@@ -67,6 +67,12 @@ STAGE_DURATION = Histogram(
     buckets=(0.01, 0.05, 0.1, 0.5, 1, 5, 15, 30, 60, 120, 300, 600),
     registry=REGISTRY,
 )
+STAGE_FAILURES = Counter(
+    "autoswe_stage_failures_total",
+    "Pipeline stage attempts that failed, by reason (each automatic retry that fails counts)",
+    ["stage", "provider", "reason"],
+    registry=REGISTRY,
+)
 LLM_TOKENS = Counter(
     "autoswe_llm_tokens_total",
     "Tokens consumed by LLM providers",

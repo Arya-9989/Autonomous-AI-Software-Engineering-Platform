@@ -105,6 +105,7 @@ class BudgetState:
 
 class TokenBudgetExceededError(LLMError):
     code = BUDGET_EXCEEDED
+    reason = "budget"
 
     def __init__(self, message: str, state: BudgetState | None = None) -> None:
         super().__init__(message)

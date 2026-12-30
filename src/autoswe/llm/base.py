@@ -107,6 +107,7 @@ class LLMError(Exception):
     """Base class for provider failures surfaced to the pipeline."""
 
     retryable: bool = False
+    reason: str = "other"  # label of autoswe_stage_failures_total: keep the set small and fixed
     http_attempts: int | None = None  # set by providers that count their HTTP requests
     # What the failed call used, per billed attempt (as in LLMResponse): a refusal, a truncated
     # answer or a lost connection is paid for too.
@@ -119,18 +120,31 @@ class LLMTransientError(LLMError):
     """Rate limits, timeouts, 5xx: the SDK already retried, the job may be resubmitted."""
 
     retryable = True
+    reason = "transient"
 
 
 class LLMConfigurationError(LLMError):
     """Bad credentials, unknown model, malformed request."""
 
+    reason = "configuration"
+
 
 class LLMRefusalError(LLMError):
     """The model declined the request."""
 
+    reason = "refusal"
+
 
 class LLMOutputError(LLMError):
     """The model answered, but not with output that matches the requested schema."""
+
+    reason = "invalid_output"
+
+
+class LLMTruncatedError(LLMOutputError):
+    """The answer was cut off by the output limit or the context window."""
+
+    reason = "truncated"
 
 
 @runtime_checkable

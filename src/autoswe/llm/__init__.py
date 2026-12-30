@@ -9,6 +9,7 @@ from autoswe.llm.base import (
     LLMRequest,
     LLMResponse,
     LLMTransientError,
+    LLMTruncatedError,
     TokenUsage,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     "LLMRequest",
     "LLMResponse",
     "LLMTransientError",
+    "LLMTruncatedError",
     "TokenUsage",
 ]
