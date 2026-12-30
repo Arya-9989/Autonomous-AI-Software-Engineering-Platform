@@ -76,15 +76,22 @@ async def _events(harness: AppHarness, job_id: str) -> list[tuple[str, dict[str,
     return [(row.type, row.payload) for row in rows]
 
 
+def _architect_failures(provider: ScriptedProvider, reason: str) -> float:
+    labels = {"stage": "architect", "provider": provider.name, "reason": reason}
+    return REGISTRY.get_sample_value("autoswe_stage_failures_total", labels) or 0
+
+
 async def test_a_transient_failure_resumes_at_the_failed_stage(
     harness_factory: HarnessFactory,
 ) -> None:
     provider = ScriptedProvider({"architect": _flaky(1)})
     harness = await harness_factory(registry=registry_with(provider), **RETRYING)
+    failures = _architect_failures(provider, "transient")
     job = await harness.wait_for((await harness.submit())["id"], {"succeeded", "failed"})
 
     assert job["status"] == "succeeded", job["error"]
     assert job["retries"] == 1 and job["run_after"] is None
+    assert _architect_failures(provider, "transient") == failures + 1  # counted, though retried
     assert provider.calls.count("analyst") == 1  # the completed stage was not run (or billed) again
     assert provider.calls.count("architect") == 2
     assert {stage["status"] for stage in job["stages"]} == {"succeeded"}
@@ -553,16 +560,12 @@ async def test_saved_answers_survive_unless_they_may_be_the_problem(
 async def test_a_failed_stage_is_counted_by_reason(
     harness_factory: HarnessFactory, error: type[Exception], reason: str
 ) -> None:
-    def count() -> float:
-        labels = {"stage": "architect", "provider": provider.name, "reason": reason}
-        return REGISTRY.get_sample_value("autoswe_stage_failures_total", labels) or 0
-
     provider = ScriptedProvider({"architect": _flaky(1, error)})
     harness = await harness_factory(registry=registry_with(provider), job_transient_retries=0)
-    before = count()
+    before = _architect_failures(provider, reason)
     job = await harness.wait_for((await harness.submit())["id"], {"succeeded", "failed"})
     assert job["status"] == "failed"
-    assert count() == before + 1
+    assert _architect_failures(provider, reason) == before + 1
 
 
 async def test_failed_calls_are_billed_and_one_stage_cannot_spend_everything(

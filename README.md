@@ -119,7 +119,8 @@ Animated WebP (479 KB), with a shorter GIF for clients that cannot show WebP.</s
   account or organisation, commits the project on an `autoswe/<job>` branch and opens a pull
   request. It never writes to an existing repository; the token is never logged or stored.
 - **Observability**: Prometheus `/metrics` (HTTP latency by route template, jobs, stage durations,
-  stage failures by reason, LLM tokens and cost, budget rejections, validation issues), structured JSON logs carrying
+  [stage failures by reason](#why-a-stage-failed), LLM tokens and cost, budget rejections,
+  validation issues), structured JSON logs carrying
   `request_id`, `job_id`, `trace_id` and `span_id`, `/healthz` and `/readyz` probes, and
   **OpenTelemetry tracing** ([ADR 0004](docs/adr/0004-opentelemetry-tracing.md)): one trace per
   job, from the submitting request across the queue to a span per agent stage, model call
@@ -415,6 +416,31 @@ curl -s -X POST localhost:8000/api/v1/jobs -H 'Content-Type: application/json' \
   -d '{"spec": "Track expenses with description, amount and spent_on date."}'
 curl -N localhost:8000/api/v1/jobs/<id>/events
 ```
+
+### Why a stage failed
+
+`autoswe_stage_failures_total{stage, provider, reason}` counts every agent run that failed,
+including the ones retried automatically:
+
+| Reason | What happened |
+|---|---|
+| `transient` | Rate limit, overload, timeout or 5xx from the provider |
+| `configuration` | Bad API key, unknown model or rejected request |
+| `refusal` | The model declined the task |
+| `invalid_output` | The answer did not match the stage's schema |
+| `truncated` | The answer hit `max_tokens` or the context window |
+| `budget` | The principal's token budget ran out mid-run |
+| `crash` | An unexpected error in the pipeline's own code |
+| `other` | A provider error with no reason of its own |
+
+For example, to see which stage misses its schema most:
+
+```promql
+sum by (stage) (increase(autoswe_stage_failures_total{reason="invalid_output"}[7d]))
+```
+
+A database error while loading or saving a stage's results fails the job but is not in this
+counter.
 
 ## Sandboxed tests and the repair loop
 
